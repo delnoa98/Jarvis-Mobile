@@ -1,25 +1,37 @@
 {
   "expo": {
-    "name": "jarvis-mobile",
+    "name": "Jarvis",
     "slug": "jarvis-mobile",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "dark",
+    "scheme": "jarvis",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#05070D"
+    },
     "ios": {
-      "supportsTablet": true
+      "bundleIdentifier": "com.kaisailabs.jarvis",
+      "supportsTablet": false,
+      "infoPlist": {
+        "UIBackgroundModes": ["audio"],
+        "NSSupportsLiveActivities": true,
+        "NSMicrophoneUsageDescription": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
+        "ITSAppUsesNonExemptEncryption": false
+      }
     },
-    "android": {
-      "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
-      },
-      "predictiveBackGestureEnabled": false
-    },
-    "web": {
-      "favicon": "./assets/favicon.png"
-    }
+    "plugins": [
+      ["expo-audio", {
+        "microphonePermission": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
+        "enableBackgroundRecording": true,
+        "enableBackgroundPlayback": true
+      }],
+      "expo-live-activity",
+      "onnxruntime-react-native",
+      "expo-secure-store",
+      ["expo-build-properties", { "ios": { "deploymentTarget": "17.0" } }]
+    ]
   }
 }

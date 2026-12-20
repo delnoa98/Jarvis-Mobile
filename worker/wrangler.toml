@@ -1,0 +1,8 @@
+name = "jarvis-mobile"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Create once with: npx wrangler kv namespace create MEMORY  (then paste the id here)
+[[kv_namespaces]]
+binding = "MEMORY"
+id = "b11e870e5930463ca4fa689a26cee30b"
