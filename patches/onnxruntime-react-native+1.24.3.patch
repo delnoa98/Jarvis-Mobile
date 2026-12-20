@@ -1,0 +1,86 @@
+diff --git a/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.h b/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.h
+index 288876c..daafaa2 100644
+--- a/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.h
++++ b/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.h
+@@ -5,8 +5,12 @@
+ #define OnnxruntimeModule_h
+ 
+ #import <React/RCTBridgeModule.h>
++#import <ReactCommon/RCTTurboModule.h>
++#import <ReactCommon/RCTTurboModuleWithJSIBindings.h>
+ 
+-@interface OnnxruntimeModule : NSObject <RCTBridgeModule>
++// Jarvis patch: a TurboModule with JSI bindings, so it works in React Native's new architecture
++// (RN 0.82+ removed RCTCxxBridge, which the original install() relied on).
++@interface OnnxruntimeModule : NSObject <RCTBridgeModule, RCTTurboModule, RCTTurboModuleWithJSIBindings>
+ 
+ @end
+ 
+diff --git a/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.mm b/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.mm
+index 8155f92..4c71907 100644
+--- a/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.mm
++++ b/node_modules/onnxruntime-react-native/ios/OnnxruntimeModule.mm
+@@ -5,49 +5,36 @@
+ #include "JsiMain.h"
+ 
+ #import <Foundation/Foundation.h>
+-#import <React/RCTBridge+Private.h>
+ #import <React/RCTUtils.h>
+-#import <ReactCommon/RCTTurboModule.h>
++#import <ReactCommon/RCTInteropTurboModule.h>
+ #import <jsi/jsi.h>
+ 
+ @implementation OnnxruntimeModule
+ 
+-@synthesize bridge = _bridge;
+-
+ static std::shared_ptr<onnxruntimejsi::Env> env;
+ 
+ RCT_EXPORT_MODULE(Onnxruntime)
+ 
+-- (void)setBridge:(RCTBridge*)bridge {
+-  _bridge = bridge;
++// Jarvis patch: React Native calls this with the JS runtime when the module is first used.
++- (void)installJSIBindingsWithRuntime:(facebook::jsi::Runtime &)runtime
++                          callInvoker:(const std::shared_ptr<facebook::react::CallInvoker> &)callInvoker {
++  env = onnxruntimejsi::install(runtime, callInvoker);
++}
++
++// Keeps the RCT_EXPORT methods (install) reachable from JS, the same way RN's legacy-module interop does.
++- (std::shared_ptr<facebook::react::TurboModule>)getTurboModule:
++    (const facebook::react::ObjCTurboModule::InitParams &)params {
++  return std::make_shared<facebook::react::ObjCInteropTurboModule>(params);
+ }
+ 
+ /**
+- * React native binding API to install onnxruntime JSI API
++ * Kept for the JS side, which calls install() once: the bindings are already in place by then.
+  */
+ RCT_EXPORT_BLOCKING_SYNCHRONOUS_METHOD(install) {
+-  @try {
+-    RCTCxxBridge* cxxBridge = (RCTCxxBridge*)_bridge;
+-    if (cxxBridge == nil) {
+-      return @false;
+-    }
+-
+-    auto jsiRuntime = (facebook::jsi::Runtime*)cxxBridge.runtime;
+-    if (jsiRuntime == nil) {
+-      return @false;
+-    }
+-    auto& runtime = *jsiRuntime;
+-    auto jsiInvoker = _bridge.jsCallInvoker;
+-
+-    env = onnxruntimejsi::install(runtime, jsiInvoker);
+-
+-    return @true;
+-  } @catch (...) {
+-    return @false;
+-  }
++  return env ? @true : @false;
+ }
+ 
+-- (void)dealloc {
++- (void)invalidate {
+   env.reset();
+ }
+ 

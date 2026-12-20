@@ -13,10 +13,10 @@ if [ ! -s "$ZIP" ]; then
   for url in \
     "https://download.onnxruntime.ai/pod-archive-onnxruntime-c-$ORT_VERSION.zip" \
     "https://onnxruntimepackages.z14.web.core.windows.net/pod-archive-onnxruntime-c-$ORT_VERSION.zip"; do
-    for attempt in 1 2 3 4; do
+    for attempt in 1; do
       echo "Downloading $url (try $attempt)"
       if curl -fsSL --retry 3 --retry-delay 10 -o "$ZIP.part" "$url"; then mv "$ZIP.part" "$ZIP"; break 2; fi
-      sleep 30
+      sleep 5
     done
   done
 fi
