@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/ort-cache
-          key: onnxruntime-c-1.24.3
+          key: onnxruntime-c-1.24.3-v2
 
       - name: Fetch ONNX Runtime pod
         run: ./scripts/ort-pod.sh
