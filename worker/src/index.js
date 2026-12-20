@@ -52,7 +52,8 @@ export default {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') return new Response(null, { headers: cors() });
     if (url.pathname === '/health') return json({ ok: true, voice: Boolean(env.ELEVENLABS_API_KEY) });
-    if (!env.APP_KEY || !safeEqual(request.headers.get('authorization') || '', `Bearer ${env.APP_KEY}`)) {
+    const appKey = env.APP_KEY || env.AppKey; // either spelling of the secret's name works
+    if (!appKey || !safeEqual(request.headers.get('authorization') || '', `Bearer ${appKey}`)) {
       return json({ error: 'not allowed' }, 401);
     }
     try {
