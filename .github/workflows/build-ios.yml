@@ -38,6 +38,15 @@ jobs:
         env:
           EXPO_PUBLIC_JARVIS_URL: ${{ vars.JARVIS_URL }}
 
+      - name: Cache ONNX Runtime pod
+        uses: actions/cache@v4
+        with:
+          path: ~/ort-cache
+          key: onnxruntime-c-1.24.3
+
+      - name: Fetch ONNX Runtime pod
+        run: ./scripts/ort-pod.sh
+
       - name: Install pods
         run: cd ios && pod install
 
