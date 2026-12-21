@@ -8,6 +8,7 @@ export type Settings = {
   humour: number;
   wakeThreshold: number;
   clapWake: boolean;
+  listening: boolean; // the main switch: false = microphone fully off
 };
 
 export const DEFAULTS: Settings = {
@@ -17,6 +18,7 @@ export const DEFAULTS: Settings = {
   humour: 50,
   wakeThreshold: 0.5,
   clapWake: true,
+  listening: true,
 };
 
 const KEY = 'jarvis.settings';

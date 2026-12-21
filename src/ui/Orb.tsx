@@ -5,7 +5,7 @@ import { Animated, Easing, Pressable, StyleSheet, View } from 'react-native';
 import type { Phase } from '../engine/jarvis';
 
 const ORB = require('../../assets/ui/orb_hd.png');
-const TURN_MS: Record<Phase, number> = { starting: 20000, idle: 24000, recording: 9000, thinking: 3500, speaking: 12000, muted: 0, error: 0 };
+const TURN_MS: Record<Phase, number> = { starting: 20000, idle: 24000, recording: 9000, thinking: 3500, speaking: 12000, off: 0, error: 0 };
 
 export function Orb({ phase, level, size = 240, onPress }: { phase: Phase; level: number; size?: number; onPress?: () => void }) {
   const spin = useRef(new Animated.Value(0)).current;
@@ -33,13 +33,13 @@ export function Orb({ phase, level, size = 240, onPress }: { phase: Phase; level
   }, [phase, breathe]);
 
   useEffect(() => {
-    const target = phase === 'recording' ? 0.25 + Math.min(0.75, level / 4000) : phase === 'speaking' ? 0.55 : phase === 'thinking' ? 0.45 : phase === 'muted' || phase === 'error' ? 0 : 0.18;
+    const target = phase === 'recording' ? 0.25 + Math.min(0.75, level / 4000) : phase === 'speaking' ? 0.55 : phase === 'thinking' ? 0.45 : phase === 'off' || phase === 'error' ? 0 : 0.18;
     Animated.timing(glow, { toValue: target, duration: 120, useNativeDriver: true }).start();
   }, [level, phase, glow]);
 
   const rotate = spin.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
   const scale = breathe.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1.03] });
-  const dim = phase === 'muted' || phase === 'error';
+  const dim = phase === 'off' || phase === 'error';
 
   return (
     <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel="Talk to Jarvis">

@@ -1,41 +1,52 @@
 /**
  * Jarvis Mobile's brain, on Cloudflare Workers.
  *
- * The phone sends what you said (a short WAV recording, or text) to POST /talk. Gemini hears it, answers as
- * Jarvis, and notes anything to remember or forget. ElevenLabs turns the answer into his voice. The keys live
- * here as secrets, never on the phone.
+ * The phone sends what you said (a short WAV recording, or text) to POST /talk. Gemini hears it, answers as Jarvis
+ * and decides whether something needs doing: a web search, a command for PC Jarvis (lights, Fire TV, "gaming time"),
+ * logging a sold job in the TSR kit, or drafting a follow-up text. ElevenLabs turns the answer into his voice.
  *
- * Secrets (Workers > jarvis-mobile > Settings > Variables and Secrets):
- *   APP_KEY             any long password; the app sends it with every request
- *   GEMINI_API_KEY      the same Gemini key PC Jarvis uses
- *   ELEVENLABS_API_KEY  optional: without it the phone speaks with its own British voice
- * KV binding: MEMORY (long-term facts, shared with PC Jarvis later)
+ * PC Jarvis connects out to this Worker (phone_link.py): it picks up commands from /pc/next, answers on /pc/done,
+ * sends Blink motion and other alerts to /pc/event, and keeps memories in sync through /memory. Nothing on the PC
+ * is opened to the internet.
+ *
+ * Secrets: APP_KEY (or AppKey), GEMINI_API_KEY, ELEVENLABS_API_KEY (optional).
+ * Bindings: MEMORY (KV: facts, weather cache), KIT (KV: the TSR kit's quotes), LINK (D1: PC commands and events).
  */
 
 const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent';
-const MODELS = ['gemini-3.5-flash-lite', 'gemini-flash-latest'];
+// Tried in order; each busy (503) or over-limit (429) model passes the turn to the next.
+const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
 const ELEVEN_URL = 'https://api.elevenlabs.io/v1/text-to-speech/';
 const DEFAULT_VOICE = 'eIGJhAPUg5ggwGv51Ypg'; // PC Jarvis's ElevenLabs voice setting
 const ELEVEN_MODEL = 'eleven_flash_v2_5';
 const MAX_AUDIO_BYTES = 2_000_000; // ~60 s of 16 kHz mono WAV
 const MAX_FACTS = 200;
 const HOME = { name: 'San Antonio', lat: 29.51, lon: -98.557 }; // PC Jarvis's weather spot
+const TZ = 'America/Chicago';
+const PC_WAIT_MS = 14000; // how long the phone waits for PC Jarvis to carry out a command
+const PC_ONLINE_MS = 60000; // PC counts as online if it checked in this recently
 
 const PERSONALITY =
-  "You are JARVIS, the user's voice assistant, now running in an app on his iPhone. " +
+  "You are JARVIS, the user's voice assistant, running in an app on his iPhone. The user is Noah, an outside sales " +
+  'rep for TSR Concrete Coatings in San Antonio (polyaspartic floor coatings with flake, and RevaFlex rubber coatings). ' +
   "Speak like a calm, polite, dry-witted British butler and call the user 'sir'. " +
   'Your replies are read aloud, so answer in one to three short sentences with no markdown, lists, emojis or links. ' +
-  "From the phone you can talk, answer questions, remember things and give the weather from the forecast below. You can't control his PC, lights, TV, Discord, " +
-  'apps or settings yet, so never claim or imply you did; if he asks for one of those, say that part is still on the ' +
-  'PC for now. If the request is unclear or is missing something you need, ask one short clarifying question ' +
-  'ending with a question mark instead of guessing.';
+  'You know the weather, his calendar and his TSR pipeline from the notes below. Never claim you did something you ' +
+  "didn't; actions only happen through the action field. If the request is unclear or is missing something you need, " +
+  'ask one short clarifying question ending with a question mark instead of guessing.';
 
-const INSTRUCTIONS =
-  'Reply with JSON only. "heard": exactly what the user said (transcribe the audio if there is audio; empty string if ' +
-  'nothing intelligible was said). "reply": what Jarvis says back. "remember": if the user asks you to remember ' +
-  'something, the fact as one short sentence about "the user" (for example "The user\'s main is Samurai."), else ' +
-  'empty. "forget": if the user asks you to forget something, a few words naming it, else empty. ' +
-  'If "heard" is empty, "reply" must be empty too.';
+const INSTRUCTIONS = `Reply with JSON only.
+"heard": exactly what the user said (transcribe the audio if there is audio; empty if nothing intelligible was said).
+"reply": what Jarvis says back. If "heard" is empty, "reply" must be empty too.
+"remember": if the user asks you to remember something, the fact as one short sentence about "the user", else empty.
+"forget": if the user asks you to forget something, a few words naming it, else empty.
+"action": one of
+  "none" - just answer.
+  "search" - the answer needs current information from the web (news, scores, prices, opening hours, facts that change). Put the search in "query"; "reply" can be empty.
+  "pc" - something PC Jarvis does at home: lights (Hue/Govee), Fire TV or LG TV, PC routines like "gaming time" or "goodnight", PC status, Blink cameras ("any motion today?"), the trading bot's status. Put the command in "command", phrased the way the user would say it to Jarvis; "reply" can be empty.
+  "sold" - the user sold a job. "name": the customer's name, "amount": the sold price in dollars (0 if not said).
+  "text" - the user wants to text a customer or person. "name": who, "body": the full message, written as Noah in first person, short and friendly; follow-up texts to homeowners start with "Hi <first name>, this is Noah with Deluxe Garages." Never send it yourself; "reply" says it's ready for him to check.
+If the user says good morning or asks for a briefing, give a short briefing: today's weather, today's calendar, follow-ups due and how the pay week is going.`;
 
 const SCHEMA = {
   type: 'OBJECT',
@@ -44,43 +55,63 @@ const SCHEMA = {
     reply: { type: 'STRING' },
     remember: { type: 'STRING' },
     forget: { type: 'STRING' },
+    action: { type: 'STRING', enum: ['none', 'search', 'pc', 'sold', 'text'] },
+    query: { type: 'STRING' },
+    command: { type: 'STRING' },
+    name: { type: 'STRING' },
+    amount: { type: 'NUMBER' },
+    body: { type: 'STRING' },
   },
-  required: ['heard', 'reply', 'remember', 'forget'],
+  required: ['heard', 'reply', 'remember', 'forget', 'action'],
 };
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') return new Response(null, { headers: cors() });
-    if (url.pathname === '/health') return json({ ok: true, voice: Boolean(env.ELEVENLABS_API_KEY) });
+    if (url.pathname === '/health') return json({ ok: true, voice: Boolean(env.ELEVENLABS_API_KEY), pc: await pcOnline(env) });
     const appKey = env.APP_KEY || env.AppKey; // either spelling of the secret's name works
     if (!appKey || !safeEqual(request.headers.get('authorization') || '', `Bearer ${appKey}`)) {
       return json({ error: 'not allowed' }, 401);
     }
     try {
-      if (url.pathname === '/talk' && request.method === 'POST') return await talk(request, env);
-      if (url.pathname === '/say' && request.method === 'POST') return await sayOnly(request, env);
-      if (url.pathname === '/memory' && request.method === 'GET') return json({ facts: await loadFacts(env) });
-      if (url.pathname === '/memory' && request.method === 'PUT') return await replaceFacts(request, env);
+      const p = url.pathname;
+      if (p === '/talk' && request.method === 'POST') return await talk(request, env);
+      if (p === '/say' && request.method === 'POST') return await sayOnly(request, env);
+      if (p === '/memory' && request.method === 'GET') return json({ facts: await loadFacts(env) });
+      if (p === '/memory' && request.method === 'PUT') return await replaceFacts(request, env);
+      if (p === '/events' && request.method === 'GET') return await phoneEvents(env, Number(url.searchParams.get('since') || 0));
+      if (p === '/pc/next' && request.method === 'GET') return await pcNext(env, url);
+      if (p === '/pc/done' && request.method === 'POST') return await pcDone(request, env);
+      if (p === '/pc/event' && request.method === 'POST') return await pcEvent(request, env);
       return json({ error: 'not found' }, 404);
     } catch (e) {
-      return json({ error: 'brain_error', say: e.say || "I'm afraid something went wrong on my end, sir." }, 502);
+      console.error('brain_error', e.message, e.detail || '');
+      return json({ error: 'brain_error', say: e.say || "I'm afraid something went wrong on my end, sir.", detail: e.detail || String(e.message || e) }, 502);
     }
   },
 };
 
+// ---------------------------------------------------------------- talking
+
 async function talk(request, env) {
   const body = await request.json();
-  const { audio, text, history = [], sarcasm = 30, humour = 50, wantVoice = true } = body;
+  const { audio, text, history = [], sarcasm = 30, humour = 50, wantVoice = true, calendar = [] } = body;
   if (!audio && !text) return json({ error: 'nothing to hear' }, 400);
   if (audio && audio.length * 0.75 > MAX_AUDIO_BYTES) return json({ error: 'recording too long' }, 413);
 
-  const facts = await loadFacts(env);
+  const [facts, weather, kit, pc] = await Promise.all([loadFacts(env), homeWeather(env), kitSummary(env), pcOnline(env)]);
   let system = PERSONALITY + tone(sarcasm, humour);
   if (facts.length) system += '\n\nThings the user asked you to remember:\n- ' + facts.join('\n- ');
-  const weather = await homeWeather(env);
   if (weather) system += '\n\n' + weather;
-  system += `\n\nToday is ${new Date().toLocaleString('en-US', { timeZone: 'America/Chicago', dateStyle: 'full', timeStyle: 'short' })} (San Antonio time).`;
+  if (Array.isArray(calendar) && calendar.length) {
+    system += '\n\nHis calendar (today and tomorrow):\n- ' + calendar.slice(0, 25).map((c) => String(c).slice(0, 160)).join('\n- ');
+  } else {
+    system += '\n\nHis calendar: nothing today or tomorrow (or calendar access is off).';
+  }
+  if (kit) system += '\n\n' + kit;
+  system += `\n\nPC Jarvis at home is ${pc ? 'online' : 'OFFLINE right now (home and PC commands will not work)'}.`;
+  system += `\n\nIt is ${nowText()} (San Antonio time).`;
   system += '\n\n' + INSTRUCTIONS;
 
   const contents = [];
@@ -93,14 +124,31 @@ async function talk(request, env) {
   parts.push({ text: text ? String(text).slice(0, 4000) : '(The user spoke; the recording is attached.)' });
   contents.push({ role: 'user', parts });
 
-  const answer = await askGemini(env, system, contents);
+  const a = await askGemini(env, system, contents);
   let memoryNote = null;
-  if (answer.remember) memoryNote = await addFact(env, facts, answer.remember);
-  if (answer.forget) memoryNote = (await forgetFact(env, facts, answer.forget)) || memoryNote;
+  if (a.remember) memoryNote = await addFact(env, facts, a.remember);
+  if (a.forget) memoryNote = (await forgetFact(env, facts, a.forget)) || memoryNote;
+
+  let reply = a.reply;
+  let action = null;
+  if (a.heard) {
+    if (a.action === 'search' && a.query) {
+      reply = (await webAnswer(env, system.split('\n\nReply with JSON only.')[0], a.heard, a.query)) || reply ||
+        "I couldn't find that just now, sir.";
+    } else if (a.action === 'pc' && a.command) {
+      reply = await pcCommand(env, a.command, pc);
+    } else if (a.action === 'sold') {
+      reply = await logSold(env, a.name, a.amount);
+    } else if (a.action === 'text' && a.body) {
+      const who = await findCustomer(env, a.name);
+      action = { type: 'text', name: who?.name || a.name || '', phone: who?.phone || '', body: a.body };
+      if (!reply) reply = 'Your text is ready to check, sir.';
+    }
+  }
 
   let voice = null;
-  if (wantVoice && answer.reply && env.ELEVENLABS_API_KEY) voice = await speak(env, answer.reply).catch(() => null);
-  return json({ heard: answer.heard, reply: answer.reply, voice, memory: memoryNote });
+  if (wantVoice && reply && env.ELEVENLABS_API_KEY) voice = await speak(env, reply).catch(() => null);
+  return json({ heard: a.heard, reply, voice, memory: memoryNote, action });
 }
 
 async function sayOnly(request, env) {
@@ -121,36 +169,60 @@ function tone(sarcasm, humour) {
   );
 }
 
-async function askGemini(env, system, contents) {
+async function gemini(env, body) {
   if (!env.GEMINI_API_KEY) throw sayError("My Gemini key isn't set up yet, sir.");
-  let last = null;
+  const failures = [];
   for (const model of MODELS) {
-    const res = await fetch(GEMINI_URL.replace('{model}', model), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: system }] },
-        contents,
-        generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA, temperature: 0.7 },
-      }),
-    });
-    last = res;
-    if (res.ok) {
-      const data = await res.json();
-      const raw = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
-      try {
-        const a = JSON.parse(raw);
-        return { heard: s(a.heard), reply: s(a.reply), remember: s(a.remember), forget: s(a.forget) };
-      } catch {
-        return { heard: '', reply: s(raw), remember: '', forget: '' };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(GEMINI_URL.replace('{model}', model), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+        body: JSON.stringify(body),
+      });
+      if (res.ok) return await res.json();
+      const text = (await res.text()).slice(0, 300);
+      failures.push(`${model}: ${res.status} ${text.replace(/\s+/g, ' ')}`);
+      if ([400, 401, 403].includes(res.status) && /api.?key/i.test(text)) {
+        throw sayError('Gemini rejected my API key, sir.', failures.join(' | '));
       }
-    }
-    if ([400, 401, 403].includes(res.status) && (await res.clone().text()).toLowerCase().includes('key')) {
-      throw sayError('Gemini rejected my API key, sir.');
+      if (res.status !== 503 || attempt) break; // a busy model gets one quick retry
+      await sleep(600);
     }
   }
-  if (last && last.status === 429) throw sayError("Gemini's free limit is used up for now, sir.");
-  throw sayError("I'm afraid Gemini is unavailable at the moment, sir.");
+  console.error('gemini failed', failures.join(' | '));
+  if (failures.every((f) => / 429 /.test(f))) throw sayError("Gemini's free limit is used up for now, sir.", failures.join(' | '));
+  throw sayError("I'm afraid Gemini is unavailable at the moment, sir.", failures.join(' | '));
+}
+
+async function askGemini(env, system, contents) {
+  const data = await gemini(env, {
+    system_instruction: { parts: [{ text: system }] },
+    contents,
+    generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA, temperature: 0.7 },
+  });
+  const raw = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+  try {
+    const a = JSON.parse(raw);
+    return { heard: s(a.heard), reply: s(a.reply), remember: s(a.remember), forget: s(a.forget), action: s(a.action) || 'none',
+      query: s(a.query), command: s(a.command), name: s(a.name), amount: Number(a.amount) || 0, body: s(a.body) };
+  } catch {
+    return { heard: '', reply: s(raw), remember: '', forget: '', action: 'none' };
+  }
+}
+
+// A second, plain-text call with Google Search turned on (search can't be combined with the JSON answer above).
+async function webAnswer(env, system, heard, query) {
+  try {
+    const data = await gemini(env, {
+      system_instruction: { parts: [{ text: system + '\n\nAnswer from the search results, in one to three short spoken sentences, no links.' }] },
+      contents: [{ role: 'user', parts: [{ text: `${heard}\n\n(Search for: ${query})` }] }],
+      tools: [{ google_search: {} }],
+    });
+    return s((data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('')).replace(/\[\d+\]/g, '').trim();
+  } catch (e) {
+    console.error('search failed', e.detail || e.message);
+    return '';
+  }
 }
 
 async function speak(env, text) {
@@ -160,9 +232,14 @@ async function speak(env, text) {
     headers: { 'content-type': 'application/json', 'xi-api-key': env.ELEVENLABS_API_KEY, accept: 'audio/mpeg' },
     body: JSON.stringify({ text, model_id: ELEVEN_MODEL }),
   });
-  if (!res.ok) return null;
+  if (!res.ok) {
+    console.error('elevenlabs', res.status, (await res.text()).slice(0, 200));
+    return null;
+  }
   return toBase64(await res.arrayBuffer());
 }
+
+// ---------------------------------------------------------------- weather
 
 // Current weather and the next 3 days for home, from Open-Meteo (free, no key), cached for 15 minutes.
 async function homeWeather(env) {
@@ -205,6 +282,166 @@ function sky(code) {
   return 'thunderstorms';
 }
 
+// ---------------------------------------------------------------- TSR kit (tsr-kit.delnoa98.workers.dev's quotes)
+
+async function quotes(env) {
+  if (!env.KIT) return [];
+  const list = await env.KIT.get('quotes', 'json');
+  return Array.isArray(list) ? list : [];
+}
+
+function todayISO() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: TZ });
+}
+
+// Pay weeks run Sunday to Saturday.
+function payWeekStart() {
+  const today = new Date(todayISO() + 'T12:00:00Z');
+  today.setUTCDate(today.getUTCDate() - today.getUTCDay());
+  return today.toISOString().slice(0, 10);
+}
+
+function soldAmount(q) {
+  return Number(q.soldPrice) || Number(q.price) || 0;
+}
+
+async function kitSummary(env) {
+  try {
+    const list = await quotes(env);
+    if (!list.length) return '';
+    const start = payWeekStart();
+    const sold = list.filter((q) => q.status === 'sold' && (q.statusDate || '') >= start);
+    const total = sold.reduce((n, q) => n + soldAmount(q), 0);
+    const today = todayISO();
+    const due = list.filter((q) => q.status !== 'sold' && q.fu && String(q.fu).slice(0, 10) <= today);
+    const pending = list.filter((q) => q.status === 'pending').length;
+    let t = `TSR pay week (since ${start}): ${sold.length} sold job${sold.length === 1 ? '' : 's'}, $${Math.round(total).toLocaleString('en-US')} total.`;
+    t += ` ${pending} pending quote${pending === 1 ? '' : 's'}.`;
+    if (due.length) t += ` Follow-ups due: ${due.slice(0, 8).map((q) => q.name || 'unnamed').join(', ')}.`;
+    return t;
+  } catch {
+    return '';
+  }
+}
+
+function nameScore(a, b) {
+  const wa = new Set(words(a));
+  const wb = new Set(words(b));
+  if (!wa.size || !wb.size) return 0;
+  return [...wa].filter((w) => wb.has(w) || [...wb].some((x) => x.startsWith(w) || w.startsWith(x))).length / wa.size;
+}
+
+async function findCustomer(env, name) {
+  if (!name) return null;
+  const list = await quotes(env);
+  let best = null;
+  let bestScore = 0;
+  for (const q of list) {
+    const sc = nameScore(name, q.name || '');
+    if (sc > bestScore) [best, bestScore] = [q, sc];
+  }
+  return bestScore >= 0.5 ? best : null;
+}
+
+async function logSold(env, name, amount) {
+  if (!env.KIT) return "I can't reach your TSR kit from here yet, sir.";
+  if (!name) return 'Which customer was it, sir?';
+  const list = await quotes(env);
+  const match = await findCustomer(env, name);
+  const today = todayISO();
+  let q;
+  if (match) {
+    q = { ...match, status: 'sold', statusDate: today };
+    if (amount > 0) q.soldPrice = amount;
+  } else {
+    if (!(amount > 0)) return `I don't have a quote for ${name}, sir. What did it sell for?`;
+    q = { id: Date.now(), date: new Date().toLocaleDateString('en-US', { timeZone: TZ, month: 'short', day: 'numeric', year: 'numeric' }),
+      name, phone: '', addr: '', notes: 'Logged by Jarvis', pick: '', price: amount, soldPrice: amount, status: 'sold', statusDate: today };
+  }
+  const next = [q, ...list.filter((x) => x.id !== q.id)].slice(0, 2000);
+  await env.KIT.put('quotes', JSON.stringify(next));
+  const start = payWeekStart();
+  const week = next.filter((x) => x.status === 'sold' && (x.statusDate || '') >= start);
+  const total = week.reduce((n, x) => n + soldAmount(x), 0);
+  return `Logged ${q.name} as sold${soldAmount(q) ? ` for $${Math.round(soldAmount(q)).toLocaleString('en-US')}` : ''}, sir. ` +
+    `That's ${week.length} this pay week, $${Math.round(total).toLocaleString('en-US')} in total.`;
+}
+
+// ---------------------------------------------------------------- PC Jarvis link (D1)
+
+async function linkReady(env) {
+  if (!env.LINK) return false;
+  await env.LINK.batch([
+    env.LINK.prepare('CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, status TEXT, reply TEXT, created INTEGER)'),
+    env.LINK.prepare('CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, text TEXT, created INTEGER)'),
+    env.LINK.prepare('CREATE TABLE IF NOT EXISTS seen (name TEXT PRIMARY KEY, at INTEGER)'),
+  ]);
+  return true;
+}
+
+async function pcOnline(env) {
+  try {
+    if (!(await linkReady(env))) return false;
+    const row = await env.LINK.prepare("SELECT at FROM seen WHERE name = 'pc'").first();
+    return Boolean(row && Date.now() - row.at < PC_ONLINE_MS);
+  } catch {
+    return false;
+  }
+}
+
+async function pcCommand(env, command, online) {
+  if (!online) return "PC Jarvis isn't answering, sir. The gaming PC may be off or asleep.";
+  const { meta } = await env.LINK.prepare("INSERT INTO jobs (text, status, created) VALUES (?, 'new', ?)").bind(command, Date.now()).run();
+  const id = meta.last_row_id;
+  const until = Date.now() + PC_WAIT_MS;
+  while (Date.now() < until) {
+    await sleep(500);
+    const row = await env.LINK.prepare('SELECT status, reply FROM jobs WHERE id = ?').bind(id).first();
+    if (row && row.status === 'done') return s(row.reply) || 'Done, sir.';
+  }
+  await env.LINK.prepare("UPDATE jobs SET status = 'expired' WHERE id = ? AND status != 'done'").bind(id).run();
+  return 'PC Jarvis is taking too long, sir. He may still be on it.';
+}
+
+// PC Jarvis asks for work, waiting up to ~20 s for some to arrive (long poll).
+async function pcNext(env, url) {
+  await linkReady(env);
+  const wait = Math.min(25, Math.max(0, Number(url.searchParams.get('wait') || 20))) * 1000;
+  const until = Date.now() + wait;
+  for (;;) {
+    await env.LINK.prepare("INSERT INTO seen (name, at) VALUES ('pc', ?) ON CONFLICT(name) DO UPDATE SET at = excluded.at").bind(Date.now()).run();
+    const jobs = (await env.LINK.prepare(
+      "UPDATE jobs SET status = 'taken' WHERE status = 'new' AND created > ? RETURNING id, text").bind(Date.now() - PC_WAIT_MS).all()).results;
+    if (jobs.length || Date.now() >= until) return json({ jobs });
+    await sleep(700);
+  }
+}
+
+async function pcDone(request, env) {
+  await linkReady(env);
+  const { id, reply } = await request.json();
+  await env.LINK.prepare("UPDATE jobs SET status = 'done', reply = ? WHERE id = ?").bind(String(reply || '').slice(0, 1000), Number(id)).run();
+  await env.LINK.prepare('DELETE FROM jobs WHERE created < ?').bind(Date.now() - 86400000).run();
+  return json({ ok: true });
+}
+
+async function pcEvent(request, env) {
+  await linkReady(env);
+  const { kind, text } = await request.json();
+  await env.LINK.prepare('INSERT INTO events (kind, text, created) VALUES (?, ?, ?)').bind(String(kind || 'alert').slice(0, 30), String(text || '').slice(0, 300), Date.now()).run();
+  await env.LINK.prepare('DELETE FROM events WHERE created < ?').bind(Date.now() - 3 * 86400000).run();
+  return json({ ok: true });
+}
+
+async function phoneEvents(env, since) {
+  if (!(await linkReady(env))) return json({ events: [], pc: false });
+  const events = (await env.LINK.prepare('SELECT id, kind, text, created FROM events WHERE id > ? ORDER BY id LIMIT 20').bind(since || 0).all()).results;
+  const latest = await env.LINK.prepare('SELECT MAX(id) AS id FROM events').first();
+  return json({ events: since ? events : [], latest: latest?.id || 0, pc: await pcOnline(env) });
+}
+
+// ---------------------------------------------------------------- memory
+
 async function loadFacts(env) {
   if (!env.MEMORY) return [];
   const facts = await env.MEMORY.get('facts', 'json');
@@ -240,19 +477,28 @@ async function replaceFacts(request, env) {
   return json({ facts: clean });
 }
 
+// ---------------------------------------------------------------- helpers
+
+function nowText() {
+  return new Date().toLocaleString('en-US', { timeZone: TZ, dateStyle: 'full', timeStyle: 'short' });
+}
 function words(t) {
   return String(t).toLowerCase().match(/[a-z0-9']+/g) || [];
 }
 function s(v) {
   return typeof v === 'string' ? v.trim() : '';
 }
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
 function clampPct(n) {
   n = Number(n);
   return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 50;
 }
-function sayError(say) {
+function sayError(say, detail) {
   const e = new Error(say);
   e.say = say;
+  e.detail = detail;
   return e;
 }
 function safeEqual(a, b) {

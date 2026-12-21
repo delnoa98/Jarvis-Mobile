@@ -6,3 +6,14 @@ compatibility_date = "2026-12-01"
 [[kv_namespaces]]
 binding = "MEMORY"
 id = "b11e870e5930463ca4fa689a26cee30b"
+
+# The TSR kit's quotes (tsr-kit.delnoa98.workers.dev), for logging sold jobs and follow-up texts
+[[kv_namespaces]]
+binding = "KIT"
+id = "414e75c1e673403ba7ccf49071f1c96f"
+
+# PC Jarvis link: commands and alerts
+[[d1_databases]]
+binding = "LINK"
+database_name = "jarvis-link"
+database_id = "e8579faa-0411-4b74-8656-4b3c50970867"

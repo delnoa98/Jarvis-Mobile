@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import type { Settings } from '../engine/settings';
 
-export function SettingsSheet({ visible, settings, onClose }: { visible: boolean; settings: Settings; onClose: (s?: Settings) => void }) {
+export function SettingsSheet({ visible, settings, onClose, onClearHistory }: { visible: boolean; settings: Settings; onClose: (s?: Settings) => void; onClearHistory: () => void }) {
   const [s, setS] = useState(settings);
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS({ ...s, [k]: v });
   return (
@@ -31,7 +31,20 @@ export function SettingsSheet({ visible, settings, onClose }: { visible: boolean
           <Text style={styles.label}>Double clap wakes Jarvis</Text>
           <Switch value={s.clapWake} onValueChange={(v) => set('clapWake', v)} />
         </View>
-        <Text style={styles.hint}>Triple clap stops or starts his listening. Keep Jarvis open in the background (don't swipe him away) so he can hear you.</Text>
+        <Text style={styles.hint}>Triple clap turns listening off. Keep Jarvis open in the background (don't swipe him away) so he can hear you.</Text>
+
+        <Text style={styles.section}>Action Button and Siri</Text>
+        <Text style={styles.hint}>
+          1. Open the Shortcuts app, tap +, add the action "Open URLs" and type jarvis://talk{'\n'}
+          2. Name the shortcut "Jarvis".{'\n'}
+          3. Settings → Action Button → Shortcut → Jarvis.{'\n'}
+          Now one press, or "Hey Siri, Jarvis", opens him already listening.
+        </Text>
+
+        <Text style={styles.section}>Home and PC</Text>
+        <Text style={styles.hint}>Lights, Fire TV, Blink alerts and PC commands go through PC Jarvis on your gaming PC, so it needs to be on with the phone link set up.</Text>
+
+        <Pressable style={styles.danger} onPress={onClearHistory}><Text style={styles.dangerText}>Clear conversation history</Text></Pressable>
       </ScrollView>
     </Modal>
   );
@@ -65,4 +78,7 @@ const styles = StyleSheet.create({
   btn: { width: 36, height: 36, borderRadius: 18, borderWidth: 1, borderColor: '#1d3448', alignItems: 'center', justifyContent: 'center' },
   btnText: { color: '#3cc8ff', fontSize: 20 },
   value: { color: '#e6f6ff', width: 48, textAlign: 'center', fontVariant: ['tabular-nums'] },
+  section: { color: '#7fd8ff', fontSize: 16, fontWeight: '600', marginTop: 8 },
+  danger: { marginTop: 10, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: '#5a2a2a', alignItems: 'center' },
+  dangerText: { color: '#ff8a8a' },
 });

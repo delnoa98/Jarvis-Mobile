@@ -21,7 +21,8 @@
         ],
         "NSSupportsLiveActivities": true,
         "NSMicrophoneUsageDescription": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSCalendarsFullAccessUsageDescription": "Jarvis reads today's and tomorrow's events for your briefings and schedule questions."
       }
     },
     "plugins": [
@@ -37,10 +38,23 @@
       "onnxruntime-react-native",
       "expo-secure-store",
       [
+        "expo-calendar",
+        {
+          "calendarPermission": "Jarvis reads today's and tomorrow's events for your briefings and schedule questions."
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
+          "speechRecognitionPermission": "Offline mode turns what you say into text on your iPhone when there's no connection."
+        }
+      ],
+      [
         "expo-build-properties",
         {
           "ios": {
-            "deploymentTarget": "17.0"
+            "deploymentTarget": "26.0"
           }
         }
       ]

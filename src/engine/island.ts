@@ -1,14 +1,15 @@
 /** Jarvis in the Dynamic Island (and on the Lock Screen) through a Live Activity. */
 import * as LiveActivity from 'expo-live-activity';
 
-export type Mood = 'listening' | 'awake' | 'thinking' | 'speaking' | 'muted' | 'offline';
+export type Mood = 'listening' | 'awake' | 'thinking' | 'speaking' | 'muted' | 'offline' | 'alert';
 
 const LINES: Record<Mood, string> = {
   listening: 'Listening for "Hey Jarvis"',
   awake: 'Yes, sir?',
   thinking: 'Thinking…',
   speaking: 'Speaking',
-  muted: 'Not listening (triple clap to wake)',
+  muted: 'Listening off (tap to talk)',
+  alert: 'Heads up',
   offline: "Can't reach my brain",
 };
 
@@ -25,6 +26,10 @@ const CONFIG: LiveActivity.LiveActivityConfig = {
 
 const MAX_AGE = 7.5 * 60 * 60 * 1000; // iOS ends Live Activities at 8 hours; start a fresh one a bit before
 
+function orb(mood: Mood) {
+  return mood === 'muted' || mood === 'offline' ? 'orb_dim' : mood === 'listening' ? 'orb_idle' : 'orb_lit';
+}
+
 let id: string | undefined;
 let startedAt = 0;
 
@@ -33,8 +38,8 @@ export function showIsland(mood: Mood, detail?: string) {
     title: 'JARVIS',
     subtitle: detail ? `${LINES[mood]} · ${detail}`.slice(0, 120) : LINES[mood],
     progressBar: {},
-    imageName: `orb_${mood === 'muted' || mood === 'offline' ? 'dim' : mood === 'listening' ? 'idle' : 'lit'}`,
-    dynamicIslandImageName: `orb_${mood === 'muted' || mood === 'offline' ? 'dim' : mood === 'listening' ? 'idle' : 'lit'}`,
+    imageName: orb(mood),
+    dynamicIslandImageName: orb(mood),
   };
   try {
     if (id && Date.now() - startedAt > MAX_AGE) hideIsland();

@@ -1,0 +1,21 @@
+diff --git a/node_modules/expo-audio/ios/AudioStream.swift b/node_modules/expo-audio/ios/AudioStream.swift
+index b6face9..161814f 100644
+--- a/node_modules/expo-audio/ios/AudioStream.swift
++++ b/node_modules/expo-audio/ios/AudioStream.swift
+@@ -39,7 +39,15 @@ class AudioStream: SharedObject {
+         try? session.setActive(false)
+       }
+     }
+-    try session.setCategory(.record, mode: .measurement)
++    // Jarvis patch: .record silences all playback while the mic streams. Keep the mic AND the speaker on,
++    // so he can listen for "Hey Jarvis" and talk at the same time.
++    var streamOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .mixWithOthers]
++#if compiler(>=6.2)
++    streamOptions.insert(.allowBluetoothHFP)
++#else
++    streamOptions.insert(.allowBluetooth)
++#endif
++    try session.setCategory(.playAndRecord, mode: .voiceChat, options: streamOptions) // voiceChat: echo cancelling, so he doesn't hear himself
+     try session.setPreferredSampleRate(requestedSampleRate)
+     try session.setActive(true)
+ 
