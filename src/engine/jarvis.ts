@@ -24,7 +24,8 @@ export type Mic = { start: () => Promise<void>; stop: () => void };
 
 const WAIT_FOR_SPEECH_MS = 5000;
 const SILENCE_AFTER_MS = 1000;
-const MAX_COMMAND_MS = 12000;
+const MAX_COMMAND_MS = 10000;
+const NO_AUDIO_MS = 1500; // mic went quiet (iOS paused it): stop waiting
 const IGNORE_START_MS = 300; // the chime
 const WAKE_COOLDOWN_MS = 1500;
 const MIN_SPEECH_LEVEL = 450; // int16 RMS; raised automatically in noisy rooms
@@ -44,7 +45,8 @@ export class Jarvis {
   private turns: Turn[] = [];
   private note = '';
   private lastWake = 0;
-  private rec: { frames: Int16Array[]; begin: number; started: boolean; lastLoud: number } | null = null;
+  private rec: { frames: Int16Array[]; begin: number; started: boolean; lastLoud: number; peak: number; lastFrame: number } | null = null;
+  private recTimer: ReturnType<typeof setInterval> | undefined;
   private player: AudioPlayer | null = null;
   private speechToken = 0;
   private watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -238,8 +240,28 @@ export class Jarvis {
       this.chime?.seekTo(0);
       this.chime?.play();
     } catch {}
-    this.rec = { frames: [], begin: Date.now(), started: false, lastLoud: Date.now() };
+    const now = Date.now();
+    this.rec = { frames: [], begin: now, started: false, lastLoud: now, peak: 0, lastFrame: now };
     this.set('recording');
+    // A clock that doesn't depend on the microphone, so recording always ends even if audio stops arriving.
+    clearInterval(this.recTimer);
+    this.recTimer = setInterval(() => this.checkRecording(), 250);
+  }
+
+  private checkRecording() {
+    const r = this.rec;
+    if (!r || this.phase !== 'recording') {
+      clearInterval(this.recTimer);
+      return;
+    }
+    const now = Date.now();
+    if (now - r.begin > MAX_COMMAND_MS || now - r.lastFrame > NO_AUDIO_MS) {
+      if (now - r.lastFrame > NO_AUDIO_MS && !r.frames.length) this.note = "Couldn't hear the microphone. Tap me to try again.";
+      this.finishRecording();
+    } else if (!r.started && now - r.begin > WAIT_FOR_SPEECH_MS) {
+      this.rec = null;
+      this.settle();
+    }
   }
 
   private speechLevel() {
@@ -251,9 +273,14 @@ export class Jarvis {
   private recordFrame(frame: Int16Array, level: number) {
     const r = this.rec!;
     const now = Date.now();
+    r.lastFrame = now;
     if (now - r.begin < IGNORE_START_MS) return;
     r.frames.push(frame);
-    if (level > this.speechLevel()) {
+    r.peak = Math.max(r.peak, level);
+    // Speech is loud next to the room. Once you've spoken, anything under a third of your loudest counts as
+    // silence, so a TV or fan can't keep him listening forever.
+    const loud = level > this.speechLevel() && (!r.started || level > r.peak * 0.33);
+    if (loud) {
       r.started = true;
       r.lastLoud = now;
     }
@@ -266,6 +293,7 @@ export class Jarvis {
   }
 
   private finishRecording() {
+    clearInterval(this.recTimer);
     const r = this.rec;
     this.rec = null;
     if (!r || !r.frames.length) return this.settle();
