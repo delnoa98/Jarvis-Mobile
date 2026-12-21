@@ -23,10 +23,11 @@ export type Snapshot = { phase: Phase; level: number; turns: Turn[]; note: strin
 export type Mic = { start: () => Promise<void>; stop: () => void };
 
 const WAIT_FOR_SPEECH_MS = 5000;
-const SILENCE_AFTER_MS = 1000;
+const SILENCE_AFTER_MS = 1400; // natural pauses mid-sentence are shorter than this
 const MAX_COMMAND_MS = 10000;
-const NO_AUDIO_MS = 1500; // mic went quiet (iOS paused it): stop waiting
-const IGNORE_START_MS = 300; // the chime
+const NO_AUDIO_MS = 2500; // no audio at all from the mic: it has stalled
+const MIN_SPEECH_MS = 600; // don't end before you've said something real
+const IGNORE_START_MS = 450; // the chime
 const WAKE_COOLDOWN_MS = 1500;
 const MIN_SPEECH_LEVEL = 450; // int16 RMS; raised automatically in noisy rooms
 const EVENT_POLL_MS = 20000;
@@ -45,7 +46,7 @@ export class Jarvis {
   private turns: Turn[] = [];
   private note = '';
   private lastWake = 0;
-  private rec: { frames: Int16Array[]; begin: number; started: boolean; lastLoud: number; peak: number; lastFrame: number } | null = null;
+  private rec: { frames: Int16Array[]; begin: number; started: boolean; lastLoud: number; peak: number; lastFrame: number; firstLoud: number } | null = null;
   private recTimer: ReturnType<typeof setInterval> | undefined;
   private player: AudioPlayer | null = null;
   private speechToken = 0;
@@ -60,6 +61,9 @@ export class Jarvis {
   private pcOnline: boolean | null = null;
   private lastEvent = 0;
   private eventTimer: ReturnType<typeof setInterval> | undefined;
+  private micTimer: ReturnType<typeof setInterval> | undefined;
+  private lastAudio = 0;
+  private restartingMic = false;
 
   constructor(run: RunModel, private settings: Settings, private mic: Mic) {
     this.wake = new OpenWakeWord(run);
@@ -85,7 +89,7 @@ export class Jarvis {
       interruptionMode: 'mixWithOthers',
     });
     await this.wake.init();
-    this.chime = createAudioPlayer(CHIME);
+    this.chime = createAudioPlayer(CHIME, { keepAudioSessionActive: true });
     const voices = await Speech.getAvailableVoicesAsync().catch(() => []);
     const gb = voices.filter((v) => v.language === 'en-GB');
     this.britishVoice = (gb.find((v) => /daniel/i.test(v.name)) || gb.find((v) => /arthur/i.test(v.name)) || gb[0])?.identifier;
@@ -95,15 +99,18 @@ export class Jarvis {
     this.set(this.listening ? 'idle' : 'off');
     this.pollEvents();
     this.eventTimer = setInterval(() => this.pollEvents(), EVENT_POLL_MS);
+    this.micTimer = setInterval(() => this.checkMic(), 1000);
   }
 
   stop() {
     clearInterval(this.eventTimer);
+    clearInterval(this.micTimer);
     this.closeMic();
   }
 
   /** Raw microphone audio (16 kHz, int16) from expo-audio's AudioStream. */
   onAudio(data: ArrayBuffer) {
+    this.lastAudio = Date.now();
     this.framer.push(new Int16Array(data), (f) => this.onFrame(f));
   }
 
@@ -114,6 +121,8 @@ export class Jarvis {
     if (!this.micOn) {
       this.oneShot = true;
       await this.openMic();
+    } else if (Date.now() - this.lastAudio > 1000) {
+      await this.restartMic();
     }
     this.wakeUp();
   }
@@ -161,9 +170,29 @@ export class Jarvis {
     try {
       await this.mic.start();
       this.micOn = true;
+      this.lastAudio = Date.now();
     } catch (e) {
       this.note = `Microphone problem: ${String(e)}`;
     }
+  }
+
+  /** iOS can silently stop the mic (other sounds, AirPods, calls). Turn it off and on again. */
+  private async restartMic() {
+    if (this.restartingMic) return;
+    this.restartingMic = true;
+    try {
+      this.closeMic();
+      await new Promise((r) => setTimeout(r, 250));
+      await this.openMic();
+      this.lastAudio = Date.now();
+    } finally {
+      this.restartingMic = false;
+    }
+  }
+
+  private checkMic() {
+    if (!this.micOn || this.restartingMic) return;
+    if (Date.now() - this.lastAudio > NO_AUDIO_MS) this.restartMic();
   }
 
   private closeMic() {
@@ -241,7 +270,7 @@ export class Jarvis {
       this.chime?.play();
     } catch {}
     const now = Date.now();
-    this.rec = { frames: [], begin: now, started: false, lastLoud: now, peak: 0, lastFrame: now };
+    this.rec = { frames: [], begin: now, started: false, lastLoud: now, peak: 0, lastFrame: now, firstLoud: 0 };
     this.set('recording');
     // A clock that doesn't depend on the microphone, so recording always ends even if audio stops arriving.
     clearInterval(this.recTimer);
@@ -255,8 +284,12 @@ export class Jarvis {
       return;
     }
     const now = Date.now();
-    if (now - r.begin > MAX_COMMAND_MS || now - r.lastFrame > NO_AUDIO_MS) {
-      if (now - r.lastFrame > NO_AUDIO_MS && !r.frames.length) this.note = "Couldn't hear the microphone. Tap me to try again.";
+    if (now - r.lastFrame > NO_AUDIO_MS && !r.started) {
+      // The mic stalled before you spoke: restart it and keep listening.
+      r.lastFrame = now;
+      r.begin = now;
+      this.restartMic();
+    } else if (now - r.begin > MAX_COMMAND_MS || now - r.lastFrame > NO_AUDIO_MS) {
       this.finishRecording();
     } else if (!r.started && now - r.begin > WAIT_FOR_SPEECH_MS) {
       this.rec = null;
@@ -279,15 +312,17 @@ export class Jarvis {
     r.peak = Math.max(r.peak, level);
     // Speech is loud next to the room. Once you've spoken, anything under a third of your loudest counts as
     // silence, so a TV or fan can't keep him listening forever.
-    const loud = level > this.speechLevel() && (!r.started || level > r.peak * 0.33);
+    const loud = level > this.speechLevel() && (!r.started || level > r.peak * 0.2);
     if (loud) {
+      if (!r.started) r.firstLoud = now;
       r.started = true;
       r.lastLoud = now;
     }
     if (!r.started && now - r.begin > WAIT_FOR_SPEECH_MS) {
       this.rec = null;
       this.settle(); // nothing said: go back to waiting, quietly
-    } else if (r.started && (now - r.lastLoud > SILENCE_AFTER_MS || now - r.begin > MAX_COMMAND_MS)) {
+    } else if (r.started && ((now - r.lastLoud > SILENCE_AFTER_MS && r.lastLoud - r.firstLoud > MIN_SPEECH_MS) ||
+                             now - r.lastLoud > 2500 || now - r.begin > MAX_COMMAND_MS)) {
       this.finishRecording();
     }
   }
@@ -339,7 +374,11 @@ export class Jarvis {
       else this.note = '';
       if (data.memory) this.refreshFacts();
       if (data.action?.type === 'text') this.draft = { name: data.action.name, phone: data.action.phone, body: data.action.body };
-      if (!data.reply) return this.settle();
+      if (!data.reply) {
+        const line = input.audio && !data.heard ? "Sorry sir, I didn't quite catch that." : "I'm not sure what to say to that, sir.";
+        this.addTurn('jarvis', line);
+        return this.speak(line);
+      }
       this.addTurn('jarvis', data.reply);
       await this.speak(data.reply, data.voice);
     } catch (e) {
@@ -399,7 +438,7 @@ export class Jarvis {
       await file.write(mp3Base64, { encoding: 'base64' }); // must finish before the player opens it
       if (token !== this.speechToken) return;
       this.player?.remove();
-      const player = createAudioPlayer(file.uri);
+      const player = createAudioPlayer(file.uri, { keepAudioSessionActive: true });
       player.volume = 1;
       this.player = player;
       let started = false;

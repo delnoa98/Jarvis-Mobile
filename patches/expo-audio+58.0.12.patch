@@ -1,8 +1,45 @@
+diff --git a/node_modules/expo-audio/ios/AudioModule.swift b/node_modules/expo-audio/ios/AudioModule.swift
+index 6d26c72..f114118 100644
+--- a/node_modules/expo-audio/ios/AudioModule.swift
++++ b/node_modules/expo-audio/ios/AudioModule.swift
+@@ -997,6 +997,10 @@ public class AudioModule: Module {
+     if registry.allPlayables.contains(where: { $0.isPlaying }) {
+       return true
+     }
++    // Jarvis patch: a live microphone stream also needs the session.
++    if AudioStream.anyStreaming {
++      return true
++    }
+     #if os(iOS)
+     return registry.allRecorders.values.contains { $0.isRecording }
+     #else
 diff --git a/node_modules/expo-audio/ios/AudioStream.swift b/node_modules/expo-audio/ios/AudioStream.swift
-index b6face9..161814f 100644
+index b6face9..fc4afbc 100644
 --- a/node_modules/expo-audio/ios/AudioStream.swift
 +++ b/node_modules/expo-audio/ios/AudioStream.swift
-@@ -39,7 +39,15 @@ class AudioStream: SharedObject {
+@@ -7,6 +7,21 @@ private let AUDIO_STREAM_STATUS = "audioStreamStatus"
+ class AudioStream: SharedObject {
+   let id = UUID().uuidString
+ 
++  // Jarvis patch: how many streams are running. AudioModule checks this before switching the audio session
++  // off after a sound finishes, which used to kill the microphone after Jarvis's first reply.
++  private static let countLock = NSLock()
++  private static var running = 0
++  static var anyStreaming: Bool {
++    countLock.lock(); defer { countLock.unlock() }
++    return running > 0
++  }
++  private static func changeCount(_ delta: Int) {
++    countLock.lock(); running = max(0, running + delta); countLock.unlock()
++  }
++  private var configObserver: NSObjectProtocol?
++  private var interruptionObserver: NSObjectProtocol?
++  private var restarting = false
++
+   private let requestedSampleRate: Double
+   private let requestedChannels: Int
+   private let encoding: AudioStreamEncoding
+@@ -39,7 +54,15 @@ class AudioStream: SharedObject {
          try? session.setActive(false)
        }
      }
@@ -19,3 +56,55 @@ index b6face9..161814f 100644
      try session.setPreferredSampleRate(requestedSampleRate)
      try session.setActive(true)
  
+@@ -89,9 +112,42 @@ class AudioStream: SharedObject {
+     self.audioEngine = engine
+     try startEngine(engine)
+     isStreaming = true
++    AudioStream.changeCount(1)
++    watchForChanges(engine)
+     emitStatus()
+   }
+ 
++  // Jarvis patch: iOS stops the engine when the audio route or session changes (AirPods, another app's sound,
++  // a phone call, Siri). Restart it so the mic keeps working instead of going silent.
++  private func watchForChanges(_ engine: AVAudioEngine) {
++    removeObservers()
++    configObserver = NotificationCenter.default.addObserver(
++      forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
++    ) { [weak self] _ in self?.restartAfterChange() }
++    interruptionObserver = NotificationCenter.default.addObserver(
++      forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main
++    ) { [weak self] note in
++      guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
++        AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
++      self?.restartAfterChange()
++    }
++  }
++
++  private func removeObservers() {
++    if let o = configObserver { NotificationCenter.default.removeObserver(o) }
++    if let o = interruptionObserver { NotificationCenter.default.removeObserver(o) }
++    configObserver = nil
++    interruptionObserver = nil
++  }
++
++  private func restartAfterChange() {
++    guard isStreaming, !restarting else { return }
++    restarting = true
++    defer { restarting = false }
++    stop()
++    try? start(deactivateSessionOnFailure: false)
++  }
++
+   // Starting the engine happens after the tap is installed. If it fails, undo the setup here: a later
+   // stop() cannot, because it returns early while isStreaming is still false.
+   private func startEngine(_ engine: AVAudioEngine) throws {
+@@ -108,6 +164,8 @@ class AudioStream: SharedObject {
+ 
+   func stop() {
+     guard isStreaming else { return }
++    removeObservers()
++    AudioStream.changeCount(-1)
+     audioEngine?.inputNode.removeTap(onBus: 0)
+     audioEngine?.stop()
+     audioEngine = nil
