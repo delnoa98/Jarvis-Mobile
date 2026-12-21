@@ -41,6 +41,33 @@ export function SettingsSheet({ visible, settings, onClose, onClearHistory }: { 
           Now one press, or "Hey Siri, Jarvis", opens him already listening.
         </Text>
 
+        <Text style={styles.section}>Arrive home</Text>
+        <Text style={styles.hint}>
+          Shortcuts app → Automation → + → Arrive → pick Home → "Run Immediately" → action "Open URLs" → jarvis://home{'\n'}
+          When you get home he turns the lights on through PC Jarvis and gives you a quick recap.
+        </Text>
+
+        <Text style={styles.section}>Health in your morning briefing</Text>
+        <Text style={styles.hint}>
+          Shortcuts app → Automation → + → Time of Day (7:00 AM, daily) → "Run Immediately", then add these actions:{'\n'}
+          1. "Find Health Samples": Steps, Start Date is Today. Then "Calculate Statistics": Sum.{'\n'}
+          2. "Find Health Samples": Sleep, Start Date is in the last 1 day. Then "Calculate Statistics": Sum (hours).{'\n'}
+          3. "Open URLs": jarvis://health?briefing=1&steps=[Steps sum]&sleep=[Sleep sum]{'\n'}
+          He'll greet you with weather, appointments, follow-ups, your pay week and your health numbers. Leave out briefing=1 to just send the numbers.
+        </Text>
+
+        <Text style={styles.section}>Widget, Control Center and StandBy</Text>
+        <Text style={styles.hint}>
+          Home Screen: hold an empty spot → Edit → Add Widget → Jarvis. Tap it to talk.{'\n'}
+          Control Center: swipe down → hold → Add a Control → Jarvis.{'\n'}
+          StandBy: charge the phone on its side, locked; swipe to the widgets and add Jarvis.
+        </Text>
+
+        <Text style={styles.section}>Battery</Text>
+        <Text style={styles.hint}>
+          Turn the Listening switch off when you don't need "Hey Jarvis": the microphone, Dynamic Island and background work all stop. You can still tap him or use the Action Button. In Low Power Mode he checks in less often.
+        </Text>
+
         <Text style={styles.section}>Home and PC</Text>
         <Text style={styles.hint}>Lights, Fire TV, Blink alerts and PC commands go through PC Jarvis on your gaming PC, so it needs to be on with the phone link set up.</Text>
 

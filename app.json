@@ -22,7 +22,15 @@
         "NSSupportsLiveActivities": true,
         "NSMicrophoneUsageDescription": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
         "ITSAppUsesNonExemptEncryption": false,
-        "NSCalendarsFullAccessUsageDescription": "Jarvis reads today's and tomorrow's events for your briefings and schedule questions."
+        "NSCalendarsFullAccessUsageDescription": "Jarvis reads your week's appointments for briefings, drive times and cancellation alerts, and adds events you ask for.",
+        "NSLocationWhenInUseUsageDescription": "Jarvis uses roughly where you are to tell you how long it takes to get to your next appointment.",
+        "NSCameraUsageDescription": "Show Jarvis something and ask about it.",
+        "NSRemindersFullAccessUsageDescription": "Jarvis adds the reminders you ask for to the Reminders app.",
+        "NSLocalNetworkUsageDescription": "Jarvis opens your Agentic OS dashboard from PC Jarvis on your home Wi-Fi.",
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true,
+          "NSAllowsArbitraryLoadsInWebContent": true
+        }
       }
     },
     "plugins": [
@@ -35,12 +43,14 @@
         }
       ],
       "expo-live-activity",
+      "@bacons/apple-targets",
       "onnxruntime-react-native",
       "expo-secure-store",
       [
         "expo-calendar",
         {
-          "calendarPermission": "Jarvis reads today's and tomorrow's events for your briefings and schedule questions."
+          "calendarPermission": "Jarvis reads your week's appointments for briefings, drive times and cancellation alerts, and adds events you ask for.",
+          "remindersPermission": "Jarvis adds the reminders you ask for to the Reminders app."
         }
       ],
       [
@@ -48,6 +58,19 @@
         {
           "microphonePermission": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
           "speechRecognitionPermission": "Offline mode turns what you say into text on your iPhone when there's no connection."
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Jarvis uses roughly where you are to tell you how long it takes to get to your next appointment.",
+          "isIosBackgroundLocationEnabled": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Show Jarvis something and ask about it."
         }
       ],
       [

@@ -21,6 +21,8 @@ const DEFAULT_VOICE = 'eIGJhAPUg5ggwGv51Ypg'; // PC Jarvis's ElevenLabs voice se
 const ELEVEN_MODEL = 'eleven_flash_v2_5';
 const MAX_AUDIO_BYTES = 2_000_000; // ~60 s of 16 kHz mono WAV
 const MAX_FACTS = 200;
+const MAX_IMAGE_BYTES = 1_500_000;
+const MAX_LIST_ITEMS = 100;
 const HOME = { name: 'San Antonio', lat: 29.51, lon: -98.557 }; // PC Jarvis's weather spot
 const TZ = 'America/Chicago';
 const PC_WAIT_MS = 14000; // how long the phone waits for PC Jarvis to carry out a command
@@ -45,8 +47,15 @@ const INSTRUCTIONS = `Reply with JSON only.
   "search" - the answer needs current information from the web (news, scores, prices, opening hours, facts that change). Put the search in "query"; "reply" can be empty.
   "pc" - something PC Jarvis does at home: lights (Hue/Govee), Fire TV or LG TV, PC routines like "gaming time" or "goodnight", PC status, Blink cameras ("any motion today?"), the trading bot's status. Put the command in "command", phrased the way the user would say it to Jarvis; "reply" can be empty.
   "sold" - the user sold a job. "name": the customer's name, "amount": the sold price in dollars (0 if not said).
+  "reminder" - remind him about something later. "body": what to remind him (short, like "Call Mike back"), "when": the local date and time as YYYY-MM-DDTHH:MM (work it out from the current time; "in 20 minutes" counts). "reply" confirms the time in words.
+  "event" - put something on his calendar. "body": the title, "when": start as YYYY-MM-DDTHH:MM, "minutes": length (60 if not said), "place": address or place if said.
+  "directions" - he wants directions to, or how long it takes to get to, a place or his next appointment. "place": the full address or place name (take it from his calendar for appointments). "reply" can be empty.
+  "list" - add to or remove from a list (grocery, to-do, ideas, notes...). "list": the list's name in lowercase, one or two words ("grocery", "to-do", "notes", "ideas"); "add": items to add separated by " | "; "remove": items to remove separated by " | ". To read a list out, use "none" and read it from his lists below.
   "text" - the user wants to text a customer or person. "name": who, "body": the full message, written as Noah in first person, short and friendly; follow-up texts to homeowners start with "Hi <first name>, this is Noah with Deluxe Garages." Never send it yourself; "reply" says it's ready for him to check.
-If the user says good morning or asks for a briefing, give a short briefing: today's weather, today's calendar, follow-ups due and how the pay week is going.`;
+If he says he just got home, use "pc" with "command": "turn on the lights" and put a short welcome-home recap (anything due today, follow-ups, tomorrow's first appointment) in "reply".
+For "pc", "reply" holds only anything extra to say after the command's result (usually empty).
+If he sends a photo, answer about the photo: describe it, read text in it, or answer his question about it.
+If the user says good morning or asks for a briefing, give a short briefing: today's weather, today's calendar, follow-ups due, how the pay week is going, and his health numbers if you have them.`;
 
 const SCHEMA = {
   type: 'OBJECT',
@@ -55,7 +64,13 @@ const SCHEMA = {
     reply: { type: 'STRING' },
     remember: { type: 'STRING' },
     forget: { type: 'STRING' },
-    action: { type: 'STRING', enum: ['none', 'search', 'pc', 'sold', 'text'] },
+    action: { type: 'STRING', enum: ['none', 'search', 'pc', 'sold', 'text', 'reminder', 'event', 'directions', 'list'] },
+    when: { type: 'STRING' },
+    minutes: { type: 'NUMBER' },
+    place: { type: 'STRING' },
+    list: { type: 'STRING' },
+    add: { type: 'STRING' },
+    remove: { type: 'STRING' },
     query: { type: 'STRING' },
     command: { type: 'STRING' },
     name: { type: 'STRING' },
@@ -70,6 +85,7 @@ export default {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') return new Response(null, { headers: cors() });
     if (url.pathname === '/health') return json({ ok: true, voice: Boolean(env.ELEVENLABS_API_KEY), pc: await pcOnline(env) });
+    if (url.pathname === '/glance') return await glance(env); // public: weather and PC status only, for the widget
     const appKey = env.APP_KEY || env.AppKey; // either spelling of the secret's name works
     if (!appKey || !safeEqual(request.headers.get('authorization') || '', `Bearer ${appKey}`)) {
       return json({ error: 'not allowed' }, 401);
@@ -81,6 +97,14 @@ export default {
       if (p === '/memory' && request.method === 'GET') return json({ facts: await loadFacts(env) });
       if (p === '/memory' && request.method === 'PUT') return await replaceFacts(request, env);
       if (p === '/events' && request.method === 'GET') return await phoneEvents(env, Number(url.searchParams.get('since') || 0));
+      if (p === '/kit' && request.method === 'GET') return json(await kitNumbers(env));
+      if (p === '/lists' && request.method === 'GET') return json({ lists: await loadLists(env) });
+      if (p === '/lists' && request.method === 'POST') {
+        const { list, add, remove } = await request.json();
+        if (!list) return json({ error: 'which list?' }, 400);
+        await changeList(env, await loadLists(env), String(list).toLowerCase(), add, remove);
+        return json({ lists: await loadLists(env) });
+      }
       if (p === '/pc/next' && request.method === 'GET') return await pcNext(env, url);
       if (p === '/pc/done' && request.method === 'POST') return await pcDone(request, env);
       if (p === '/pc/event' && request.method === 'POST') return await pcEvent(request, env);
@@ -96,19 +120,33 @@ export default {
 
 async function talk(request, env) {
   const body = await request.json();
-  const { audio, text, history = [], sarcasm = 30, humour = 50, wantVoice = true, calendar = [] } = body;
-  if (!audio && !text) return json({ error: 'nothing to hear' }, 400);
+  const { audio, text, image, history = [], sarcasm = 30, humour = 50, wantVoice = true, calendar = [], drive = false,
+    health = null, location = null } = body;
+  if (!audio && !text && !image) return json({ error: 'nothing to hear' }, 400);
   if (audio && audio.length * 0.75 > MAX_AUDIO_BYTES) return json({ error: 'recording too long' }, 413);
+  if (image && image.length * 0.75 > MAX_IMAGE_BYTES) return json({ error: 'photo too big' }, 413);
 
-  const [facts, weather, kit, pc] = await Promise.all([loadFacts(env), homeWeather(env), kitSummary(env), pcOnline(env)]);
+  const [facts, weather, kit, pc, lists] = await Promise.all([loadFacts(env), homeWeather(env), kitSummary(env), pcOnline(env), loadLists(env)]);
   let system = PERSONALITY + tone(sarcasm, humour);
   if (facts.length) system += '\n\nThings the user asked you to remember:\n- ' + facts.join('\n- ');
   if (weather) system += '\n\n' + weather;
   if (Array.isArray(calendar) && calendar.length) {
-    system += '\n\nHis calendar (today and tomorrow):\n- ' + calendar.slice(0, 25).map((c) => String(c).slice(0, 160)).join('\n- ');
+    system += '\n\nHis calendar (the next 7 days):\n- ' + calendar.slice(0, 40).map((c) => String(c).slice(0, 160)).join('\n- ');
   } else {
-    system += '\n\nHis calendar: nothing today or tomorrow (or calendar access is off).';
+    system += '\n\nHis calendar: nothing in the next 7 days (or calendar access is off).';
   }
+  const listNames = Object.keys(lists);
+  if (listNames.length) {
+    system += '\n\nHis lists:\n' + listNames.map((n) => `- ${n}: ${lists[n].length ? lists[n].join(', ') : '(empty)'}`).join('\n');
+  }
+  if (health && typeof health === 'object') {
+    const h = [];
+    if (Number(health.steps) >= 0 && health.steps !== undefined) h.push(`${Math.round(health.steps).toLocaleString('en-US')} steps`);
+    if (Number(health.sleep) > 0) h.push(`${Number(health.sleep).toFixed(1)} hours of sleep last night`);
+    if (Number(health.workout) > 0) h.push(`${Math.round(health.workout)} workout minutes`);
+    if (h.length) system += `\n\nHis health today (from Apple Health): ${h.join(', ')}.`;
+  }
+  if (drive) system += '\n\nHe is DRIVING: answer in one short sentence and avoid follow-up questions unless you truly need one.';
   if (kit) system += '\n\n' + kit;
   system += `\n\nPC Jarvis at home is ${pc ? 'online' : 'OFFLINE right now (home and PC commands will not work)'}.`;
   system += `\n\nIt is ${nowText()} (San Antonio time).`;
@@ -121,7 +159,8 @@ async function talk(request, env) {
   }
   const parts = [];
   if (audio) parts.push({ inline_data: { mime_type: 'audio/wav', data: audio } });
-  parts.push({ text: text ? String(text).slice(0, 4000) : '(The user spoke; the recording is attached.)' });
+  if (image) parts.push({ inline_data: { mime_type: 'image/jpeg', data: image } });
+  parts.push({ text: text ? String(text).slice(0, 4000) : audio ? '(The user spoke; the recording is attached.)' : '(The user sent a photo. Tell him what you see.)' });
   contents.push({ role: 'user', parts });
 
   const a = await askGemini(env, system, contents);
@@ -136,7 +175,22 @@ async function talk(request, env) {
       reply = (await webAnswer(env, system.split('\n\nReply with JSON only.')[0], a.heard, a.query)) || reply ||
         "I couldn't find that just now, sir.";
     } else if (a.action === 'pc' && a.command) {
-      reply = await pcCommand(env, a.command, pc);
+      const done = await pcCommand(env, a.command, pc);
+      reply = a.reply ? `${done} ${a.reply}` : done;
+    } else if (a.action === 'reminder' && a.when && a.body) {
+      action = { type: 'reminder', body: a.body.slice(0, 200), when: a.when };
+      if (!reply) reply = "I'll remind you, sir.";
+    } else if (a.action === 'event' && a.when && a.body) {
+      action = { type: 'event', title: a.body.slice(0, 200), when: a.when, minutes: Math.max(5, Math.min(720, a.minutes || 60)), place: a.place };
+      if (!reply) reply = "It's on your calendar, sir.";
+    } else if (a.action === 'directions' && a.place) {
+      const trip = await tripTo(a.place, location);
+      action = { type: 'directions', place: a.place, lat: trip?.lat, lon: trip?.lon };
+      const eta = trip?.minutes ? `It's about ${spokenMinutes(trip.minutes)} by road before traffic, sir. ` : '';
+      reply = `${eta}${reply || 'Opening directions in Maps for live traffic.'}`.trim();
+    } else if (a.action === 'list' && a.list) {
+      const note = await changeList(env, lists, a.list, a.add, a.remove);
+      if (!reply) reply = note;
     } else if (a.action === 'sold') {
       reply = await logSold(env, a.name, a.amount);
     } else if (a.action === 'text' && a.body) {
@@ -148,7 +202,7 @@ async function talk(request, env) {
 
   let voice = null;
   if (wantVoice && reply && env.ELEVENLABS_API_KEY) voice = await speak(env, reply).catch(() => null);
-  return json({ heard: a.heard, reply, voice, memory: memoryNote, action });
+  return json({ heard: a.heard || (image && !audio && !text ? '(photo)' : ''), reply, voice, memory: memoryNote, action });
 }
 
 async function sayOnly(request, env) {
@@ -204,7 +258,8 @@ async function askGemini(env, system, contents) {
   try {
     const a = JSON.parse(raw);
     return { heard: s(a.heard), reply: s(a.reply), remember: s(a.remember), forget: s(a.forget), action: s(a.action) || 'none',
-      query: s(a.query), command: s(a.command), name: s(a.name), amount: Number(a.amount) || 0, body: s(a.body) };
+      query: s(a.query), command: s(a.command), name: s(a.name), amount: Number(a.amount) || 0, body: s(a.body),
+      when: s(a.when), minutes: Number(a.minutes) || 0, place: s(a.place), list: s(a.list).toLowerCase(), add: s(a.add), remove: s(a.remove) };
   } catch {
     return { heard: '', reply: s(raw), remember: '', forget: '', action: 'none' };
   }
@@ -407,6 +462,8 @@ async function pcCommand(env, command, online) {
 async function pcNext(env, url) {
   await linkReady(env);
   const wait = Math.min(25, Math.max(0, Number(url.searchParams.get('wait') || 20))) * 1000;
+  const os = url.searchParams.get('os'); // the Agentic OS dashboard's link, for the app's OS screen
+  if (os && /^https?:\/\//.test(os) && env.MEMORY && (await env.MEMORY.get('pc:os')) !== os) await env.MEMORY.put('pc:os', os.slice(0, 500));
   const until = Date.now() + wait;
   for (;;) {
     await env.LINK.prepare("INSERT INTO seen (name, at) VALUES ('pc', ?) ON CONFLICT(name) DO UPDATE SET at = excluded.at").bind(Date.now()).run();
@@ -437,7 +494,100 @@ async function phoneEvents(env, since) {
   if (!(await linkReady(env))) return json({ events: [], pc: false });
   const events = (await env.LINK.prepare('SELECT id, kind, text, created FROM events WHERE id > ? ORDER BY id LIMIT 20').bind(since || 0).all()).results;
   const latest = await env.LINK.prepare('SELECT MAX(id) AS id FROM events').first();
-  return json({ events: since ? events : [], latest: latest?.id || 0, pc: await pcOnline(env) });
+  const os = env.MEMORY ? await env.MEMORY.get('pc:os') : null;
+  return json({ events: since ? events : [], latest: latest?.id || 0, pc: await pcOnline(env), os });
+}
+
+// ---------------------------------------------------------------- widget, HUD and notifications
+
+async function glance(env) {
+  let w = null;
+  try {
+    const res = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${HOME.lat}&longitude=${HOME.lon}` +
+      '&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&temperature_unit=fahrenheit' +
+      '&timezone=America%2FChicago&forecast_days=1', { signal: AbortSignal.timeout(3000), cf: { cacheTtl: 600 } });
+    if (res.ok) {
+      const d = await res.json();
+      w = { temp: Math.round(d.current.temperature_2m), sky: sky(d.current.weather_code),
+        high: Math.round(d.daily.temperature_2m_max[0]), low: Math.round(d.daily.temperature_2m_min[0]) };
+    }
+  } catch {}
+  return new Response(JSON.stringify({ weather: w, pc: await pcOnline(env) }), {
+    headers: { 'content-type': 'application/json', 'cache-control': 'max-age=300', ...cors() },
+  });
+}
+
+async function kitNumbers(env) {
+  const list = await quotes(env);
+  const start = payWeekStart();
+  const sold = list.filter((q) => q.status === 'sold' && (q.statusDate || '') >= start);
+  const today = todayISO();
+  const due = list.filter((q) => q.status !== 'sold' && q.fu && String(q.fu).slice(0, 10) <= today);
+  return {
+    weekStart: start,
+    sold: sold.length,
+    total: Math.round(sold.reduce((n, q) => n + soldAmount(q), 0)),
+    pending: list.filter((q) => q.status === 'pending').length,
+    due: due.slice(0, 20).map((q) => q.name || 'unnamed'),
+  };
+}
+
+// ---------------------------------------------------------------- lists and notes (KV)
+
+async function loadLists(env) {
+  if (!env.MEMORY) return {};
+  const l = await env.MEMORY.get('lists', 'json');
+  return l && typeof l === 'object' && !Array.isArray(l) ? l : {};
+}
+
+async function changeList(env, lists, name, add, remove) {
+  if (!env.MEMORY) return "I can't keep lists right now, sir.";
+  name = name.replace(/\s+list$/, '').trim().slice(0, 30) || 'to-do';
+  const items = Array.isArray(lists[name]) ? [...lists[name]] : [];
+  const split = (t) => String(t || '').split('|').map((x) => x.trim()).filter(Boolean).map((x) => x.slice(0, 200));
+  const added = split(add).filter((x) => !items.some((i) => i.toLowerCase() === x.toLowerCase()));
+  items.push(...added);
+  const gone = [];
+  for (const r of split(remove)) {
+    const i = items.findIndex((x) => x.toLowerCase().includes(r.toLowerCase()) || r.toLowerCase().includes(x.toLowerCase()));
+    if (i >= 0) gone.push(...items.splice(i, 1));
+  }
+  const next = { ...lists, [name]: items.slice(-MAX_LIST_ITEMS) };
+  if (!next[name].length && gone.length && !added.length) delete next[name];
+  await env.MEMORY.put('lists', JSON.stringify(next));
+  if (added.length && !gone.length) return `Added ${added.join(', ')} to your ${name} list, sir.`;
+  if (gone.length && !added.length) return `Took ${gone.join(', ')} off your ${name} list, sir.`;
+  if (added.length || gone.length) return `Your ${name} list is updated, sir.`;
+  return `That's already on your ${name} list, sir.`;
+}
+
+// ---------------------------------------------------------------- directions (free: OpenStreetMap search + OSRM)
+
+async function tripTo(place, from) {
+  try {
+    const q = encodeURIComponent(/san antonio|tx|texas|\d{5}/i.test(place) ? place : `${place}, San Antonio, TX`);
+    const g = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=us&q=${q}`, {
+      headers: { 'user-agent': 'JarvisMobile/1.0 (personal assistant; github.com/delnoa98)' }, signal: AbortSignal.timeout(4000),
+    });
+    const hit = g.ok ? (await g.json())[0] : null;
+    if (!hit) return null;
+    const lat = Number(hit.lat);
+    const lon = Number(hit.lon);
+    if (!from || !Number.isFinite(Number(from.lat)) || !Number.isFinite(Number(from.lon))) return { lat, lon };
+    const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${Number(from.lon)},${Number(from.lat)};${lon},${lat}?overview=false`,
+      { signal: AbortSignal.timeout(4000) });
+    const route = r.ok ? (await r.json()).routes?.[0] : null;
+    return { lat, lon, minutes: route ? Math.max(1, Math.round(route.duration / 60)) : 0 };
+  } catch {
+    return null;
+  }
+}
+
+function spokenMinutes(m) {
+  if (m < 60) return `${m} minute${m === 1 ? '' : 's'}`;
+  const h = Math.floor(m / 60);
+  const r = m % 60;
+  return `${h} hour${h === 1 ? '' : 's'}${r ? ` ${r} minutes` : ''}`;
 }
 
 // ---------------------------------------------------------------- memory

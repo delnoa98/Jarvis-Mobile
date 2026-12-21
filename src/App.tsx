@@ -6,12 +6,28 @@ import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import * as Linking from 'expo-linking';
 import * as SMS from 'expo-sms';
+import * as Battery from 'expo-battery';
 import { Jarvis, type Snapshot } from './engine/jarvis';
 import { loadWakeModels } from './engine/models';
 import { loadSettings, saveSettings, DEFAULTS, type Settings } from './engine/settings';
 import { askCalendarPermission } from './engine/context';
+import { askLocationPermission, takePhoto } from './engine/device';
+import { askNotificationPermission } from './engine/notify';
 import { Orb } from './ui/Orb';
 import { SettingsSheet } from './ui/SettingsSheet';
+import { Hud } from './ui/Hud';
+import { Drive } from './ui/Drive';
+import { ListsScreen } from './ui/Lists';
+import { OsScreen } from './ui/OsScreen';
+
+type Tab = 'talk' | 'hud' | 'drive' | 'lists' | 'os';
+const TABS: { id: Tab; label: string; icon: string }[] = [
+  { id: 'talk', label: 'Talk', icon: '◉' },
+  { id: 'hud', label: 'HUD', icon: '◎' },
+  { id: 'drive', label: 'Drive', icon: '➤' },
+  { id: 'lists', label: 'Lists', icon: '☰' },
+  { id: 'os', label: 'OS', icon: '⌂' },
+];
 
 const STATUS: Record<Snapshot['phase'], string> = {
   starting: 'Booting up…',
@@ -31,20 +47,39 @@ export default function App() {
   );
 }
 
-/** jarvis://talk (Action Button / Siri Shortcut) opens Jarvis ready to listen. */
-function wantsTalk(url: string | null) {
-  return Boolean(url && /^jarvis:\/\/(talk|listen)/i.test(url));
+/**
+ * Links from Shortcuts, the widget and Control Center:
+ * jarvis://talk (listen now), jarvis://home (arrived home), jarvis://health?steps=&sleep=&briefing=1,
+ * jarvis://briefing, jarvis://drive, jarvis://hud.
+ */
+function readLink(url: string | null): { path: string; query: Record<string, string> } | null {
+  if (!url || !/^jarvis:/i.test(url)) return null;
+  const m = /^jarvis:\/\/([^?#/]*)[^?#]*(?:\?([^#]*))?/i.exec(url);
+  if (!m) return null;
+  const query: Record<string, string> = {};
+  for (const pair of (m[2] || '').split('&')) {
+    if (!pair) continue;
+    const [k, v = ''] = pair.split('=');
+    try {
+      query[decodeURIComponent(k).toLowerCase()] = decodeURIComponent(v.replace(/\+/g, ' ')).trim();
+    } catch {}
+  }
+  return { path: m[1].toLowerCase(), query };
 }
 
 function JarvisScreen() {
   const jarvis = useRef<Jarvis | null>(null);
-  const [snap, setSnap] = useState<Snapshot>({ phase: 'starting', level: 0, turns: [], note: '', listening: true, draft: null, pcOnline: null });
+  const [snap, setSnap] = useState<Snapshot>({ phase: 'starting', level: 0, turns: [], note: '', listening: true, draft: null, pcOnline: null,
+    osLink: null, kit: null, drive: false, photo: null, lowPower: false });
+  const [tab, setTab] = useState<Tab>('talk');
+  const [charging, setCharging] = useState(false);
+  const [listsKey, setListsKey] = useState(0);
   const [settings, setSettings] = useState<Settings>(DEFAULTS);
   const [showSettings, setShowSettings] = useState(false);
   const [typed, setTyped] = useState('');
   const [bootError, setBootError] = useState('');
   const boot = useRef(new Animated.Value(0)).current;
-  const pendingTalk = useRef(false);
+  const pendingLink = useRef<string | null>(null);
   const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   // iPhone Duo: narrow outer screen when closed, big near-square inner screen when open. Lay out by the space we
@@ -59,37 +94,75 @@ function JarvisScreen() {
     onBuffer: (b) => jarvis.current?.onAudio(b.data),
   });
 
-  // Screen stays on while he's listening and open. Listening off: the phone sleeps normally, saving battery.
+  // Battery: the screen only stays on in drive mode, or on the HUD while charging (night clock). Otherwise it sleeps
+  // normally and Jarvis keeps listening in the background.
   useEffect(() => {
-    if (snap.listening) activateKeepAwakeAsync('jarvis').catch(() => {});
+    const sub = Battery.addBatteryStateListener(({ batteryState }) =>
+      setCharging(batteryState === Battery.BatteryState.CHARGING || batteryState === Battery.BatteryState.FULL));
+    Battery.getBatteryStateAsync().then((b) => setCharging(b === Battery.BatteryState.CHARGING || b === Battery.BatteryState.FULL)).catch(() => {});
+    return () => sub.remove();
+  }, []);
+  const awake = tab === 'drive' || (tab === 'hud' && charging);
+  useEffect(() => {
+    if (awake) activateKeepAwakeAsync('jarvis').catch(() => {});
     else deactivateKeepAwake('jarvis').catch(() => {});
-  }, [snap.listening]);
+  }, [awake]);
+
+  // Drive tab = drive mode (short answers, listening on).
+  useEffect(() => {
+    jarvis.current?.setDrive(tab === 'drive');
+    if (tab === 'lists') setListsKey((k) => k + 1);
+  }, [tab]);
+
+  // A new list change by voice: refresh the Lists tab next time it's shown.
+  const lastTurn = snap.turns[snap.turns.length - 1]?.at;
+  useEffect(() => {
+    if (tab === 'lists') setListsKey((k) => k + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastTurn]);
+
+  const handleLink = (url: string | null) => {
+    const l = readLink(url);
+    const j = jarvis.current;
+    if (!l) return;
+    if (!j) {
+      pendingLink.current = url;
+      return;
+    }
+    if (l.path === 'talk' || l.path === 'listen' || l.path === '') {
+      setTab((t) => (t === 'drive' ? t : 'talk'));
+      j.tap();
+    } else if (l.path === 'home') j.arrivedHome();
+    else if (l.path === 'health') j.healthFromShortcut(l.query, l.query.briefing === '1' || l.query.briefing === 'true');
+    else if (l.path === 'briefing') j.healthFromShortcut(l.query, true);
+    else if (l.path === 'drive') setTab('drive');
+    else if (l.path === 'hud') setTab('hud');
+  };
 
   useEffect(() => {
     Animated.timing(boot, { toValue: 1, duration: 1600, useNativeDriver: true }).start();
     let unsub: (() => void) | undefined;
-    const linkSub = Linking.addEventListener('url', ({ url }) => {
-      if (!wantsTalk(url)) return;
-      if (jarvis.current) jarvis.current.tap();
-      else pendingTalk.current = true;
-    });
+    const linkSub = Linking.addEventListener('url', ({ url }) => handleLink(url));
     (async () => {
       try {
-        if (wantsTalk(await Linking.getInitialURL())) pendingTalk.current = true;
+        pendingLink.current = await Linking.getInitialURL();
         const s = await loadSettings();
         setSettings(s);
         const perm = await requestRecordingPermissionsAsync();
         if (!perm.granted) throw new Error('I need the microphone to hear you, sir. Allow it in Settings > Jarvis.');
-        askCalendarPermission();
+        await askCalendarPermission();
+        await askNotificationPermission();
+        askLocationPermission();
         const run = await loadWakeModels();
         const j = new Jarvis(run, s, { start: () => stream.start(), stop: () => stream.stop() });
         jarvis.current = j;
         unsub = j.subscribe(setSnap);
         await j.start();
         if (!s.brainUrl || !s.appKey) setShowSettings(true);
-        if (pendingTalk.current) {
-          pendingTalk.current = false;
-          j.tap();
+        if (pendingLink.current) {
+          const url = pendingLink.current;
+          pendingLink.current = null;
+          handleLink(url);
         }
       } catch (e) {
         setBootError(e instanceof Error ? e.message : String(e));
@@ -117,6 +190,16 @@ function JarvisScreen() {
   const toggleListening = async (on: boolean) => {
     await jarvis.current?.setListening(on);
     await save({ ...settings, listening: on });
+  };
+
+  const camera = async () => {
+    try {
+      const p = await takePhoto();
+      if (p) await jarvis.current?.attachPhoto(p);
+    } catch (e) {
+      setBootError(e instanceof Error ? e.message : String(e));
+      setTimeout(() => setBootError(''), 5000);
+    }
   };
 
   const send = () => {
@@ -176,10 +259,48 @@ function JarvisScreen() {
       )}
     />
   );
+  const photo = snap.photo ? (
+    <View style={styles.photoRow}>
+      <Text style={styles.photoText}>📷 Photo attached: ask about it for the next 3 minutes</Text>
+      <Pressable onPress={() => jarvis.current?.clearPhoto()} hitSlop={10}><Text style={styles.photoX}>✕</Text></Pressable>
+    </View>
+  ) : null;
   const input = (
-    <View style={[styles.inputRow, { paddingBottom: Math.max(insets.bottom, 12) }]}>
+    <View style={styles.inputRow}>
+      <Pressable style={styles.camBtn} onPress={camera} hitSlop={6} accessibilityLabel="Show Jarvis something with the camera">
+        <Text style={styles.camIcon}>📷</Text>
+      </Pressable>
       <TextInput style={styles.input} value={typed} onChangeText={setTyped} placeholder="Or type to Jarvis…" placeholderTextColor="#4b5d70"
         onSubmitEditing={send} returnKeyType="send" />
+    </View>
+  );
+  const talk = wide ? (
+    <View style={styles.split}>
+      <View style={styles.leftPane}>{orb}</View>
+      <View style={styles.rightPane}>
+        {draft}
+        {photo}
+        {chat}
+        {input}
+      </View>
+    </View>
+  ) : (
+    <>
+      {orb}
+      {draft}
+      {photo}
+      {chat}
+      {input}
+    </>
+  );
+  const tabs = (
+    <View style={[styles.tabs, { paddingBottom: Math.max(insets.bottom, 8) }]}>
+      {TABS.map((t) => (
+        <Pressable key={t.id} style={styles.tab} onPress={() => setTab(t.id)} accessibilityRole="tab" accessibilityState={{ selected: tab === t.id }}>
+          <Text style={[styles.tabIcon, tab === t.id && styles.tabOn]}>{t.icon}</Text>
+          <Text style={[styles.tabLabel, tab === t.id && styles.tabOn]}>{t.label}</Text>
+        </Pressable>
+      ))}
     </View>
   );
 
@@ -188,23 +309,15 @@ function JarvisScreen() {
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <StatusBar style="light" />
       {header}
-      {wide ? (
-        <View style={styles.split}>
-          <View style={styles.leftPane}>{orb}</View>
-          <View style={styles.rightPane}>
-            {draft}
-            {chat}
-            {input}
-          </View>
-        </View>
-      ) : (
-        <>
-          {orb}
-          {draft}
-          {chat}
-          {input}
-        </>
-      )}
+      <View style={{ flex: 1 }}>
+        {tab === 'talk' && talk}
+        {tab === 'hud' && <Hud brainUrl={settings.brainUrl} kit={snap.kit} pcOnline={snap.pcOnline} onTalk={() => jarvis.current?.tap()} dim={charging && new Date().getHours() >= 22} />}
+        {tab === 'drive' && <Drive snap={snap} onTalk={() => jarvis.current?.tap()} onAsk={(t) => jarvis.current?.typed(t)} onExit={() => setTab('talk')} />}
+        {tab === 'lists' && <ListsScreen brainUrl={settings.brainUrl} appKey={settings.appKey} refreshKey={listsKey} />}
+        {tab === 'os' && <OsScreen link={snap.osLink} pcOnline={snap.pcOnline} />}
+      </View>
+      {tab !== 'talk' && snap.draft ? draft : null}
+      {tabs}
       <SettingsSheet visible={showSettings} settings={settings} onClose={closeSettings} onClearHistory={() => jarvis.current?.clearConversation()} />
     </KeyboardAvoidingView>
   );
@@ -241,6 +354,16 @@ const styles = StyleSheet.create({
   draftBtnText: { color: '#9fc4dc' },
   draftSend: { backgroundColor: '#1E9BFF', borderColor: '#1E9BFF' },
   draftSendText: { color: '#fff', fontWeight: '600' },
-  inputRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingTop: 8 },
+  inputRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingTop: 8, paddingBottom: 8 },
+  camBtn: { width: 44, height: 44, borderRadius: 22, borderWidth: 1, borderColor: '#1d3448', alignItems: 'center', justifyContent: 'center', backgroundColor: '#0b1320' },
+  camIcon: { fontSize: 20 },
+  photoRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginHorizontal: 16, marginTop: 8, padding: 10, borderRadius: 12, backgroundColor: '#0b1a2a', borderWidth: 1, borderColor: '#2FB6FF44' },
+  photoText: { color: '#a8e4ff', fontSize: 13, flex: 1 },
+  photoX: { color: '#7fd8ff', fontSize: 16, paddingLeft: 10 },
+  tabs: { flexDirection: 'row', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#1d3448', paddingTop: 6, backgroundColor: '#060a12' },
+  tab: { flex: 1, alignItems: 'center', gap: 2, paddingVertical: 2 },
+  tabIcon: { color: '#4f6b80', fontSize: 18 },
+  tabLabel: { color: '#4f6b80', fontSize: 11 },
+  tabOn: { color: '#7fd8ff' },
   input: { flex: 1, borderWidth: 1, borderColor: '#1d3448', borderRadius: 22, paddingHorizontal: 16, paddingVertical: 11, color: '#e6f6ff', backgroundColor: '#0b1320' },
 });

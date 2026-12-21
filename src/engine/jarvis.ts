@@ -3,7 +3,9 @@
  * brain (the Cloudflare Worker) and speaking the answer. Mirrors PC Jarvis's listener.py flow. With listening off the
  * microphone is fully off; a tap on the orb (or the Action Button) still lets you ask one thing.
  */
+import { AppState, type AppStateStatus } from 'react-native';
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from 'expo-audio';
+import * as Battery from 'expo-battery';
 import * as Speech from 'expo-speech';
 import * as Haptics from 'expo-haptics';
 import { File, Paths } from 'expo-file-system';
@@ -11,7 +13,9 @@ import { OpenWakeWord, FRAME, type RunModel } from '../wake/openWakeWord';
 import { ClapDetector } from '../wake/clap';
 import { Framer, rms, wavBase64 } from './audio';
 import { hideIsland, showIsland, type Mood } from './island';
-import { calendarLines, saveFactsLocally } from './context';
+import { calendarChanges, calendarLines, saveFactsLocally, saveHealth, todaysHealth } from './context';
+import { addCalendarEvent, addToReminders, openDirections, roughLocation } from './device';
+import { notifyNow, remindAt, scheduleRoutine, type Kit } from './notify';
 import { loadHistory, saveHistory, clearHistory } from './history';
 import { offlineAnswer, offlineAvailable, transcribe } from './offline';
 import type { Settings } from './settings';
@@ -19,7 +23,10 @@ import type { Settings } from './settings';
 export type Phase = 'starting' | 'idle' | 'recording' | 'thinking' | 'speaking' | 'off' | 'error';
 export type Turn = { role: 'you' | 'jarvis'; text: string; at: number; offline?: boolean };
 export type TextDraft = { name: string; phone: string; body: string };
-export type Snapshot = { phase: Phase; level: number; turns: Turn[]; note: string; listening: boolean; draft: TextDraft | null; pcOnline: boolean | null };
+export type Snapshot = {
+  phase: Phase; level: number; turns: Turn[]; note: string; listening: boolean; draft: TextDraft | null; pcOnline: boolean | null;
+  osLink: string | null; kit: Kit | null; drive: boolean; photo: string | null; lowPower: boolean;
+};
 export type Mic = { start: () => Promise<void>; stop: () => void };
 
 const WAIT_FOR_SPEECH_MS = 5000;
@@ -30,7 +37,14 @@ const MIN_SPEECH_MS = 600; // don't end before you've said something real
 const IGNORE_START_MS = 450; // the chime
 const WAKE_COOLDOWN_MS = 1500;
 const MIN_SPEECH_LEVEL = 450; // int16 RMS; raised automatically in noisy rooms
-const EVENT_POLL_MS = 20000;
+// Battery: how often Jarvis checks in with his brain. Slower in the background and in Low Power Mode.
+const POLL_FOREGROUND_MS = 20000;
+const POLL_BACKGROUND_MS = 60000;
+const POLL_LOW_POWER_MS = 180000;
+const KIT_EVERY_MS = 30 * 60000;
+const CALENDAR_EVERY_MS = 5 * 60000;
+const PREROLL_FRAMES = 14; // ~1.1 s of audio kept so "Hey Jarvis" isn't clipped when the wake word wakes up
+const GATE_HOLD_MS = 2500; // keep the wake word running this long after the last sound
 
 const CHIME = require('../../assets/sounds/chime.wav');
 
@@ -64,6 +78,24 @@ export class Jarvis {
   private micTimer: ReturnType<typeof setInterval> | undefined;
   private lastAudio = 0;
   private restartingMic = false;
+  // battery savers
+  private foreground = AppState.currentState === 'active';
+  private lowPower = false;
+  private pollTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastKit = 0;
+  private tickToken = 0;
+  private lastCalendar = 0;
+  private floor = 300; // slow-moving estimate of the room's quiet level
+  private gateUntil = 0; // the wake word only runs while there's sound (it's the biggest battery cost)
+  private preroll: Int16Array[] = [];
+  private lastEmit = 0;
+  private subs: { remove: () => void }[] = [];
+  // features
+  private osLink: string | null = null;
+  private kit: Kit | null = null;
+  private drive = false;
+  private photo: { base64: string; uri: string } | null = null;
+  private photoUntil = 0;
 
   constructor(run: RunModel, private settings: Settings, private mic: Mic) {
     this.wake = new OpenWakeWord(run);
@@ -77,7 +109,8 @@ export class Jarvis {
 
   updateSettings(s: Settings) {
     this.settings = s;
-    this.pollEvents();
+    this.lastKit = 0; // new brain address or key: fetch everything again
+    this.tick();
   }
 
   async start() {
@@ -97,13 +130,72 @@ export class Jarvis {
     this.listening = this.settings.listening !== false;
     if (this.listening) await this.openMic();
     this.set(this.listening ? 'idle' : 'off');
-    this.pollEvents();
-    this.eventTimer = setInterval(() => this.pollEvents(), EVENT_POLL_MS);
-    this.micTimer = setInterval(() => this.checkMic(), 1000);
+    this.lowPower = await Battery.isLowPowerModeEnabledAsync().catch(() => false);
+    this.subs.push(
+      AppState.addEventListener('change', (st) => this.onAppState(st)),
+      Battery.addLowPowerModeListener(({ lowPowerMode }) => {
+        this.lowPower = lowPowerMode;
+        this.emit(true);
+      }),
+    );
+    this.tick();
+    this.micTimer = setInterval(() => this.checkMic(), 2000);
+  }
+
+  /** One loop for all background checks, spaced out to save battery. */
+  private async tick() {
+    clearTimeout(this.pollTimer);
+    const token = ++this.tickToken; // only the newest loop reschedules itself, so loops never pile up
+    await this.pollEvents();
+    if (token !== this.tickToken) return;
+    const now = Date.now();
+    if (now - this.lastKit > KIT_EVERY_MS) {
+      this.lastKit = now;
+      this.refreshKit();
+    }
+    if (now - this.lastCalendar > (this.foreground ? CALENDAR_EVERY_MS : CALENDAR_EVERY_MS * 2)) {
+      this.lastCalendar = now;
+      this.checkCalendar();
+    }
+    const wait = this.lowPower ? POLL_LOW_POWER_MS : this.foreground ? POLL_FOREGROUND_MS : POLL_BACKGROUND_MS;
+    this.pollTimer = setTimeout(() => this.tick(), wait);
+  }
+
+  private onAppState(st: AppStateStatus) {
+    const was = this.foreground;
+    this.foreground = st === 'active';
+    if (this.foreground && !was) {
+      this.lastCalendar = 0; // fresh look when you open the app
+      this.tick();
+      if (this.micOn && Date.now() - this.lastAudio > 1500) this.restartMic();
+    }
+    this.emit(true);
+  }
+
+  private async refreshKit() {
+    const { brainUrl, appKey } = this.settings;
+    if (!brainUrl || !appKey) return;
+    try {
+      const res = await fetch(`${brainUrl.replace(/\/$/, '')}/kit`, { headers: { authorization: `Bearer ${appKey}` } });
+      if (!res.ok) return;
+      this.kit = await res.json();
+      await scheduleRoutine(this.kit!);
+      this.emit(true);
+    } catch {}
+  }
+
+  private async checkCalendar() {
+    const alerts = await calendarChanges();
+    for (const a of alerts) {
+      notifyNow('Calendar change', a).catch(() => {});
+      this.alert('calendar', a);
+    }
   }
 
   stop() {
     clearInterval(this.eventTimer);
+    clearTimeout(this.pollTimer);
+    this.subs.forEach((x) => x.remove());
     clearInterval(this.micTimer);
     this.closeMic();
   }
@@ -149,18 +241,18 @@ export class Jarvis {
         this.set('off');
       }
     }
-    this.emit();
+    this.emit(true);
   }
 
   clearDraft() {
     this.draft = null;
-    this.emit();
+    this.emit(true);
   }
 
   clearConversation() {
     this.turns = [];
     clearHistory();
-    this.emit();
+    this.emit(true);
   }
 
   // ---- microphone
@@ -229,12 +321,29 @@ export class Jarvis {
     if (this.phase === 'idle') {
       this.quiet.push(level);
       if (this.quiet.length > 25) this.quiet.shift();
+      // falls quickly to quiet, rises slowly, so steady noise (fan, TV) slowly becomes "quiet"
+      this.floor = level < this.floor ? this.floor * 0.7 + level * 0.3 : this.floor * 0.998 + level * 0.002;
     }
     if (this.phase === 'recording' && this.rec) this.recordFrame(frame, level);
     if (this.listening && (this.phase === 'idle' || this.phase === 'speaking')) {
-      this.queue.push(frame);
-      if (this.queue.length > 8) this.queue.splice(0, this.queue.length - 8); // phone busy: skip old audio
-      this.drain();
+      // Battery: the wake-word models only run while there's sound. In a quiet room they sleep.
+      const now = Date.now();
+      const open = now < this.gateUntil;
+      if (level > Math.max(160, this.floor * 2.2)) {
+        if (!open) {
+          this.queue.push(...this.preroll); // the start of "Hey…" that came before the sound got loud
+          this.preroll = [];
+        }
+        this.gateUntil = now + GATE_HOLD_MS;
+      }
+      if (now < this.gateUntil) {
+        this.queue.push(frame);
+        if (this.queue.length > 24) this.queue.splice(0, this.queue.length - 24); // phone busy: skip old audio
+        this.drain();
+      } else {
+        this.preroll.push(frame);
+        if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
+      }
     }
     this.emit();
   }
@@ -337,13 +446,16 @@ export class Jarvis {
     this.ask({ audio: wavBase64(all) });
   }
 
-  private async ask(input: { audio?: string; text?: string }) {
+  private async ask(input: { audio?: string; text?: string; hidden?: boolean }) {
     const { brainUrl, appKey, sarcasm, humour } = this.settings;
-    if (input.text) this.addTurn('you', input.text);
+    if (input.text && !input.hidden) this.addTurn('you', input.text);
     this.set('thinking');
     if (!brainUrl || !appKey) return this.askOffline(input, 'Add my brain address and key in Settings to get my full brain.');
     const history = this.turns.slice(-12).map((t) => ({ role: t.role, text: t.text }));
-    const calendar = await calendarLines();
+    // A photo stays with your questions for 3 minutes, so you can ask follow-ups about it.
+    if (this.photo && Date.now() > this.photoUntil) this.photo = null;
+    const photo = this.photo;
+    const [calendar, health, location] = await Promise.all([calendarLines(), todaysHealth(), roughLocation()]);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
     let res: Response;
@@ -351,7 +463,12 @@ export class Jarvis {
       res = await fetch(`${brainUrl.replace(/\/$/, '')}/talk`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${appKey}` },
-        body: JSON.stringify({ ...input, history: input.text ? history.slice(0, -1) : history, sarcasm, humour, calendar }),
+        body: JSON.stringify({
+          audio: input.audio, text: input.text, image: photo?.base64,
+          history: input.text && !input.hidden ? history.slice(0, -1) : history,
+          sarcasm, humour, calendar, drive: this.drive, location,
+          health: health ? { steps: health.steps, sleep: health.sleep, workout: health.workout } : null,
+        }),
         signal: controller.signal,
       });
     } catch {
@@ -373,7 +490,7 @@ export class Jarvis {
       else if (data.memory?.forgot) this.note = `Forgot: ${data.memory.forgot}`;
       else this.note = '';
       if (data.memory) this.refreshFacts();
-      if (data.action?.type === 'text') this.draft = { name: data.action.name, phone: data.action.phone, body: data.action.body };
+      if (data.action) await this.doAction(data.action);
       if (!data.reply) {
         const line = input.audio && !data.heard ? "Sorry sir, I didn't quite catch that." : "I'm not sure what to say to that, sir.";
         this.addTurn('jarvis', line);
@@ -385,6 +502,66 @@ export class Jarvis {
       const line = e instanceof SpokenError ? e.message : "Something went wrong talking to my brain, sir.";
       this.set('error', line);
       await this.speak(line);
+    }
+  }
+
+  /** Carries out what the brain decided on the phone itself. */
+  private async doAction(a: { type: string; [k: string]: any }) {
+    try {
+      if (a.type === 'text') this.draft = { name: a.name, phone: a.phone, body: a.body };
+      else if (a.type === 'reminder') {
+        const at = await remindAt(a.body, a.when);
+        addToReminders(a.body, a.when).catch(() => {});
+        this.note = at ? `Reminder set for ${at.toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` :
+          "Couldn't set that reminder: allow notifications for Jarvis in Settings.";
+      } else if (a.type === 'event') {
+        const ok = await addCalendarEvent(a.title, a.when, a.minutes, a.place);
+        this.note = ok ? `Added to your calendar: ${a.title}` : "Couldn't add it: allow Calendar access for Jarvis in Settings.";
+      } else if (a.type === 'directions') {
+        setTimeout(() => openDirections(a.place, a.lat, a.lon), 2500); // after he starts talking
+      }
+    } catch {}
+  }
+
+  /** Camera vision: the next thing you ask (or "what's this?") goes with this photo. */
+  async attachPhoto(p: { base64: string; uri: string }) {
+    this.photo = p;
+    this.photoUntil = Date.now() + 3 * 60000;
+    this.emit(true);
+    await this.ask({ text: 'What do you see in this photo?', hidden: true });
+  }
+
+  clearPhoto() {
+    this.photo = null;
+    this.emit(true);
+  }
+
+  setDrive(on: boolean) {
+    this.drive = on;
+    if (on && !this.listening) this.setListening(true);
+    this.emit(true);
+  }
+
+  /** jarvis://home from an "Arrive Home" Shortcut automation: lights on and a quick recap. */
+  async arrivedHome() {
+    if (this.phase === 'thinking') return;
+    this.stopSpeaking();
+    await this.ask({ text: 'I just got home.', hidden: true });
+  }
+
+  /** jarvis://health?steps=…&sleep=…&workout=… from a Shortcut that reads Apple Health. briefing=1 asks for the briefing. */
+  async healthFromShortcut(q: Record<string, string>, briefing: boolean) {
+    const num = (v?: string) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
+    let sleep = num(q.sleep);
+    if (sleep !== undefined && sleep > 24 * 60) sleep /= 3600; // Shortcuts may send seconds…
+    else if (sleep !== undefined && sleep > 24) sleep /= 60; // …or minutes
+    saveHealth({ steps: num(q.steps), sleep, workout: num(q.workout) });
+    if (briefing && this.phase !== 'thinking') {
+      this.stopSpeaking();
+      await this.ask({ text: 'Good morning, Jarvis. Give me my briefing.', hidden: true });
+    } else {
+      this.note = 'Health numbers updated';
+      this.emit(true);
     }
   }
 
@@ -486,12 +663,13 @@ export class Jarvis {
       if (!res.ok) return;
       const data = await res.json();
       this.pcOnline = Boolean(data.pc);
+      if (data.os) this.osLink = data.os;
       const first = this.lastEvent === 0;
       this.lastEvent = Math.max(this.lastEvent, data.latest || 0, ...(data.events || []).map((e: { id: number }) => e.id));
       if (!first) {
         for (const e of data.events || []) this.alert(e.kind, e.text);
       }
-      this.emit();
+      this.emit(true);
     } catch {}
   }
 
@@ -499,9 +677,10 @@ export class Jarvis {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
     showIsland('alert', text);
     this.addTurn('jarvis', text);
-    this.note = kind === 'motion' ? 'Blink camera alert' : 'Alert from PC Jarvis';
+    this.note = kind === 'motion' ? 'Blink camera alert' : kind === 'calendar' ? 'Calendar change' : 'Alert from PC Jarvis';
     if (this.phase === 'idle' || this.phase === 'off') {
-      this.speak(kind === 'motion' ? `Sir, ${text.replace(/^🎥\s*/, '').replace(/^Motion:\s*/i, 'motion at ')}.` : text);
+      this.speak(kind === 'motion' ? `Sir, ${text.replace(/^🎥\s*/, '').replace(/^Motion:\s*/i, 'motion at ')}.`
+        : kind === 'calendar' ? `Heads up, sir. ${text}` : text);
     }
     setTimeout(() => { if (this.phase === 'idle' || this.phase === 'off') this.set(this.phase); }, 15000);
   }
@@ -535,14 +714,19 @@ export class Jarvis {
     // Listening switched off: no Dynamic Island at all, so nothing runs or shows. It comes back for a tapped question.
     if (phase === 'off') hideIsland();
     else showIsland(mood, phase === 'thinking' && lastYou ? `"${lastYou.text}"` : undefined);
-    this.emit();
+    this.emit(true);
   }
 
   private snapshot(): Snapshot {
-    return { phase: this.phase, level: this.level, turns: this.turns, note: this.note, listening: this.listening, draft: this.draft, pcOnline: this.pcOnline };
+    return { phase: this.phase, level: this.level, turns: this.turns, note: this.note, listening: this.listening, draft: this.draft,
+      pcOnline: this.pcOnline, osLink: this.osLink, kit: this.kit, drive: this.drive, photo: this.photo?.uri || null, lowPower: this.lowPower };
   }
 
-  private emit() {
+  /** Updates the screen. Mic-level updates are skipped in the background and capped at ~8 a second (battery). */
+  private emit(force = false) {
+    const now = Date.now();
+    if (!force && (!this.foreground || now - this.lastEmit < 120)) return;
+    this.lastEmit = now;
     const s = this.snapshot();
     this.listeners.forEach((fn) => fn(s));
   }

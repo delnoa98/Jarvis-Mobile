@@ -1,0 +1,34 @@
+import w from './src/index.js';
+const kv = () => { const m = new Map(); return { m, get: async (k, t) => m.has(k) ? (t === 'json' ? JSON.parse(m.get(k)) : m.get(k)) : null, put: async (k, v) => m.set(k, v) }; };
+const KIT = kv(); KIT.m.set('quotes', JSON.stringify([{ id: 1, name: 'Maria Garza', status: 'pending', fu: '2026-01-01' }, { id: 2, name: 'Bob', status: 'sold', soldPrice: 5000, statusDate: '2099-01-01' }]));
+const env = { APP_KEY: 'k', GEMINI_API_KEY: 'g', MEMORY: kv(), KIT };
+let next; let lastBody;
+globalThis.fetch = async (url, init) => {
+  url = String(url);
+  if (url.includes('open-meteo')) return new Response(JSON.stringify({ current: { temperature_2m: 71.4, weather_code: 1 }, daily: { temperature_2m_max: [80], temperature_2m_min: [60] } }));
+  if (url.includes('nominatim')) return new Response(JSON.stringify([{ lat: '29.5', lon: '-98.5' }]));
+  if (url.includes('osrm')) return new Response(JSON.stringify({ routes: [{ duration: 1100 }] }));
+  if (url.includes('generativelanguage')) { lastBody = JSON.parse(init.body); return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(next) }] } }] })); }
+  return new Response('x');
+};
+const call = async (path, body, auth = true) => (await w.fetch(new Request('https://x' + path, { method: body ? 'POST' : 'GET', headers: auth ? { authorization: 'Bearer k' } : {}, body: body && JSON.stringify(body) }), env)).json();
+const b = { heard: 'x', reply: '', remember: '', forget: '' };
+next = { ...b, action: 'reminder', body: 'Call Mike', when: '2026-12-21T15:00' };
+console.log('reminder', JSON.stringify(await call('/talk', { text: 'remind me' })));
+next = { ...b, action: 'event', body: 'Garza estimate', when: '2026-12-22T14:00', place: '1 Main St' };
+console.log('event', JSON.stringify((await call('/talk', { text: 'book' })).action));
+next = { ...b, action: 'directions', place: '123 Oak St, San Antonio' };
+const d = await call('/talk', { text: 'how long', location: { lat: 29.4, lon: -98.6 } });
+console.log('directions', d.reply, JSON.stringify(d.action));
+next = { ...b, action: 'list', list: 'grocery list', add: 'milk | eggs' };
+console.log('list add', (await call('/talk', { text: 'add' })).reply);
+next = { ...b, action: 'list', list: 'grocery', remove: 'milk' };
+console.log('list rm', (await call('/talk', { text: 'rm' })).reply, JSON.stringify(await call('/lists')));
+next = { ...b, heard: '', reply: 'A garage floor with grey flake, sir.', action: 'none' };
+const ph = await call('/talk', { image: 'AAAA', health: { steps: 4321, sleep: 6.5 }, drive: true });
+console.log('photo', ph.heard, ph.reply, lastBody.contents.at(-1).parts.map((p) => Object.keys(p)[0]).join(','), /4,321 steps/.test(lastBody.system_instruction.parts[0].text), /DRIVING/.test(lastBody.system_instruction.parts[0].text), /grocery: eggs/.test(lastBody.system_instruction.parts[0].text));
+console.log('kit', JSON.stringify(await call('/kit')));
+console.log('glance', JSON.stringify(await call('/glance', null, false)));
+console.log('noauth kit', JSON.stringify(await call('/kit', null, false)));
+const pl = await (await w.fetch(new Request('https://x/lists', { method: 'POST', headers: { authorization: 'Bearer k' }, body: JSON.stringify({ list: 'to-do', add: 'Call supplier' }) }), env)).json();
+console.log('post list', JSON.stringify(pl));
