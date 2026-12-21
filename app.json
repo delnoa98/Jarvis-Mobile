@@ -80,7 +80,8 @@
             "deploymentTarget": "26.0"
           }
         }
-      ]
+      ],
+      "./plugins/no-push.js"
     ]
   }
 }

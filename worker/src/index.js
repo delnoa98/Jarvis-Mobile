@@ -105,7 +105,7 @@ export default {
         await changeList(env, await loadLists(env), String(list).toLowerCase(), add, remove);
         return json({ lists: await loadLists(env) });
       }
-      if (p === '/pc/next' && request.method === 'GET') return await pcNext(env, url);
+      if (p === '/pc/next' && request.method === 'GET') return await pcNext(env, url, request);
       if (p === '/pc/done' && request.method === 'POST') return await pcDone(request, env);
       if (p === '/pc/event' && request.method === 'POST') return await pcEvent(request, env);
       return json({ error: 'not found' }, 404);
@@ -459,10 +459,10 @@ async function pcCommand(env, command, online) {
 }
 
 // PC Jarvis asks for work, waiting up to ~20 s for some to arrive (long poll).
-async function pcNext(env, url) {
+async function pcNext(env, url, request) {
   await linkReady(env);
   const wait = Math.min(25, Math.max(0, Number(url.searchParams.get('wait') || 20))) * 1000;
-  const os = url.searchParams.get('os'); // the Agentic OS dashboard's link, for the app's OS screen
+  const os = request.headers.get('x-jarvis-os'); // the Agentic OS dashboard's link (a header: it holds the hub key, so it stays out of logs)
   if (os && /^https?:\/\//.test(os) && env.MEMORY && (await env.MEMORY.get('pc:os')) !== os) await env.MEMORY.put('pc:os', os.slice(0, 500));
   const until = Date.now() + wait;
   for (;;) {
