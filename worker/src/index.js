@@ -10,7 +10,8 @@
  * is opened to the internet.
  *
  * Secrets: APP_KEY (or AppKey), GEMINI_API_KEY, ELEVENLABS_API_KEY (optional).
- * Bindings: MEMORY (KV: facts, weather cache), KIT (KV: the TSR kit's quotes), LINK (D1: PC commands and events).
+ * Bindings: MEMORY (KV: facts, weather cache), KIT (KV: the TSR kit's quotes), LINK (D1: PC commands and events),
+ * TRADING (D1: the trading bot dashboard's database, read only here).
  */
 
 const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent';
@@ -45,12 +46,13 @@ const INSTRUCTIONS = `Reply with JSON only.
 "action": one of
   "none" - just answer.
   "search" - the answer needs current information from the web (news, scores, prices, opening hours, facts that change). Put the search in "query"; "reply" can be empty.
-  "pc" - something PC Jarvis does at home: lights (Hue/Govee), Fire TV or LG TV, PC routines like "gaming time" or "goodnight", PC status, Blink cameras ("any motion today?"), the trading bot's status. Put the command in "command", phrased the way the user would say it to Jarvis; "reply" can be empty.
+  "pc" - something PC Jarvis does at home: lights (Hue/Govee), Fire TV or LG TV, PC routines like "gaming time" or "goodnight", PC status, Blink cameras ("any motion today?"). Put the command in "command", phrased the way the user would say it to Jarvis; "reply" can be empty.
   "sold" - the user sold a job. "name": the customer's name, "amount": the sold price in dollars (0 if not said).
   "reminder" - remind him about something later. "body": what to remind him (short, like "Call Mike back"), "when": the local date and time as YYYY-MM-DDTHH:MM (work it out from the current time; "in 20 minutes" counts). "reply" confirms the time in words.
   "event" - put something on his calendar. "body": the title, "when": start as YYYY-MM-DDTHH:MM, "minutes": length (60 if not said), "place": address or place if said.
   "directions" - he wants directions to, or how long it takes to get to, a place or his next appointment. "place": the full address or place name (take it from his calendar for appointments). "reply" can be empty.
   "list" - add to or remove from a list (grocery, to-do, ideas, notes...). "list": the list's name in lowercase, one or two words ("grocery", "to-do", "notes", "ideas"); "add": items to add separated by " | "; "remove": items to remove separated by " | ". To read a list out, use "none" and read it from his lists below.
+  "trading" - anything about his trading bot (how it's doing, account value, today's gain or loss, positions, recent trades, whether it's running). "reply" can be empty.
   "note" - notes about a customer or appointment (he just left an appointment, or says "add a note to the Garza quote"). "name": the customer's name, "body": the notes cleaned up into short clear sentences. "reply" can be empty.
   "text" - the user wants to text a customer or person. "name": who, "body": the full message, written as Noah in first person, short and friendly; follow-up texts to homeowners start with "Hi <first name>, this is Noah with Deluxe Garages." Never send it yourself; "reply" says it's ready for him to check.
 If he says he just got home, use "pc" with "command": "turn on the lights" and put a short welcome-home recap (anything due today, follow-ups, tomorrow's first appointment) in "reply".
@@ -67,7 +69,7 @@ const SCHEMA = {
     reply: { type: 'STRING' },
     remember: { type: 'STRING' },
     forget: { type: 'STRING' },
-    action: { type: 'STRING', enum: ['none', 'search', 'pc', 'sold', 'text', 'reminder', 'event', 'directions', 'list', 'note'] },
+    action: { type: 'STRING', enum: ['none', 'search', 'pc', 'sold', 'text', 'reminder', 'event', 'directions', 'list', 'note', 'trading'] },
     when: { type: 'STRING' },
     minutes: { type: 'NUMBER' },
     place: { type: 'STRING' },
@@ -112,7 +114,8 @@ export default {
       if (p === '/pc/run' && request.method === 'POST') {
         const { command } = await request.json();
         if (!command) return json({ error: 'no command' }, 400);
-        const reply = await pcCommand(env, String(command).slice(0, 300), await pcOnline(env));
+        const reply = /trading|\bbot\b/i.test(command) ? await tradingReport(env) // read straight from the bot's dashboard
+          : await pcCommand(env, String(command).slice(0, 300), await pcOnline(env));
         const voice = env.ELEVENLABS_API_KEY ? await speak(env, reply).catch(() => null) : null;
         return json({ reply, voice });
       }
@@ -203,6 +206,8 @@ async function talk(request, env) {
     } else if (a.action === 'list' && a.list) {
       const note = await changeList(env, lists, a.list, a.add, a.remove);
       if (!reply) reply = note;
+    } else if (a.action === 'trading') {
+      reply = await tradingReport(env);
     } else if (a.action === 'note' && a.body) {
       reply = await addQuoteNote(env, a.name, a.body);
     } else if (a.action === 'sold') {
@@ -562,6 +567,34 @@ async function cams(env) {
   const rows = (await env.LINK.prepare("SELECT id, text, created FROM events WHERE kind = 'motion' ORDER BY id DESC LIMIT 12").all()).results;
   const shots = await Promise.all(rows.map(async (r) => ({ ...r, image: env.MEMORY ? await env.MEMORY.get(`img:${r.id}`) : null })));
   return json({ shots });
+}
+
+// ---------------------------------------------------------------- the trading bot (read from its dashboard's D1)
+
+async function tradingReport(env) {
+  if (!env.TRADING) return "I can't see the trading bot from here yet, sir.";
+  const row = await env.TRADING.prepare("SELECT v, updated FROM kv WHERE k = 'state'").first();
+  if (!row) return "The trading bot hasn't reported in yet, sir.";
+  let st;
+  try {
+    st = JSON.parse(row.v);
+  } catch {
+    return "I couldn't read the trading bot's report, sir.";
+  }
+  const usd = (n) => `$${Math.abs(Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+  const age = (Date.now() - new Date(st.updated || 0).getTime()) / 60000;
+  const a = st.account || {};
+  const day = Number(a.day_change) || 0;
+  const pos = Array.isArray(st.positions) ? st.positions : [];
+  const open = pos.reduce((n, p) => n + (Number(p.pl_usd) || 0), 0);
+  const best = [...pos].sort((x, y) => (y.pl_pct || 0) - (x.pl_pct || 0))[0];
+  const closed = (Array.isArray(st.results) ? st.results : []).reduce((t, r) => ({ n: t.n + (r.closed || 0), w: t.w + (r.wins || 0), pl: t.pl + (Number(r.realized) || 0) }), { n: 0, w: 0, pl: 0 });
+  let t = `The bot is ${st.power === 'running' ? 'running' : st.power || 'stopped'}${st.paused_reason ? ` but paused (${st.paused_reason})` : ''} in ${st.mode || 'paper'} mode`;
+  if (age > 15) t += `, though it last checked in ${Math.round(age)} minutes ago`;
+  t += `. The account is at ${usd(a.equity)}, ${day >= 0 ? 'up' : 'down'} ${usd(day)} today (${Math.abs(Number(a.day_change_pct) || 0).toFixed(2)}%).`;
+  if (pos.length) t += ` ${pos.length} positions open, ${open >= 0 ? 'up' : 'down'} ${usd(open)} together${best ? `; best is ${String(best.symbol).replace(/USD$/, '')} at ${best.pl_pct >= 0 ? '+' : ''}${best.pl_pct}%` : ''}.`;
+  if (closed.n) t += ` Closed trades: ${closed.w} of ${closed.n} won, ${closed.pl >= 0 ? 'up' : 'down'} ${usd(closed.pl)}.`;
+  return t;
 }
 
 // ---------------------------------------------------------------- notes on TSR quotes
