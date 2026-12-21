@@ -7,5 +7,7 @@
       <key>NSExtensionPointIdentifier</key>
       <string>com.apple.widgetkit-extension</string>
     </dict>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>The Jarvis widget shows your next appointment on the Lock Screen.</string>
   </dict>
 </plist>

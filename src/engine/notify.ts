@@ -3,6 +3,7 @@
  * - Reminders you ask for ("remind me at 3 to call Mike").
  * - A daily follow-up nudge at 9:00 with the TSR customers due a text.
  * - A Saturday 7:00 pm pay-week recap.
+ * - A Sunday 6:00 pm weekly recap (tap it and he talks you through the week).
  * - Calendar alerts: an appointment cancelled or moved.
  * The daily and weekly ones are rescheduled with fresh numbers each time Jarvis checks the TSR kit.
  */
@@ -46,7 +47,7 @@ export async function notifyNow(title: string, body: string) {
   await Notifications.scheduleNotificationAsync({ content: { title, body, sound: true }, trigger: null });
 }
 
-export type Kit = { weekStart: string; sold: number; total: number; pending: number; due: string[] };
+export type Kit = { weekStart: string; lastWeek?: { sold: number; total: number }; sold: number; total: number; pending: number; due: string[] };
 
 function nextAt(hour: number, weekday?: number) {
   const d = new Date();
@@ -64,8 +65,23 @@ function nextAt(hour: number, weekday?: number) {
 const money = (n: number) => `$${Math.round(n).toLocaleString('en-US')}`;
 
 /** Replaces the follow-up nudge and the pay-week recap with current numbers. Cheap: two local schedules. */
-export async function scheduleRoutine(kit: Kit) {
+export async function scheduleRoutine(kit: Kit, weekAhead?: number) {
   if (!(await ok())) return;
+  await Notifications.cancelScheduledNotificationAsync('jarvis-weekly').catch(() => {});
+  // On Sunday the pay week has just rolled over, so "last week" is the week that ended yesterday.
+  const sunday = nextAt(18, 0);
+  const last = new Date().getDay() === 0 ? kit.lastWeek : { sold: kit.sold, total: kit.total };
+  await Notifications.scheduleNotificationAsync({
+    identifier: 'jarvis-weekly',
+    content: {
+      title: 'Your weekly recap',
+      body: `${last ? `Last pay week: ${last.sold} sold, ${money(last.total)}. ` : ''}${kit.pending} pending, ${kit.due.length} follow-ups due` +
+        `${weekAhead !== undefined ? `, ${weekAhead} appointments this week` : ''}. Tap and I'll walk you through it.`,
+      sound: true,
+      data: { action: 'recap' },
+    },
+    trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: sunday },
+  });
   await Notifications.cancelScheduledNotificationAsync('jarvis-followups').catch(() => {});
   await Notifications.cancelScheduledNotificationAsync('jarvis-payweek').catch(() => {});
   if (kit.due.length) {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Animated, FlatList, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
@@ -7,7 +7,7 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import * as Linking from 'expo-linking';
 import * as SMS from 'expo-sms';
 import * as Battery from 'expo-battery';
-import { Jarvis, type Snapshot } from './engine/jarvis';
+import { Jarvis, SOUNDS, type Snapshot } from './engine/jarvis';
 import { loadWakeModels } from './engine/models';
 import { loadSettings, saveSettings, DEFAULTS, type Settings } from './engine/settings';
 import { askCalendarPermission } from './engine/context';
@@ -19,12 +19,14 @@ import { Hud } from './ui/Hud';
 import { Drive } from './ui/Drive';
 import { ListsScreen } from './ui/Lists';
 import { OsScreen } from './ui/OsScreen';
+import { PcScreen } from './ui/PcScreen';
+import { PowerCore } from './ui/Core';
 
-type Tab = 'talk' | 'hud' | 'drive' | 'lists' | 'os';
+type Tab = 'home' | 'drive' | 'pc' | 'lists' | 'os';
 const TABS: { id: Tab; label: string; icon: string }[] = [
-  { id: 'talk', label: 'Talk', icon: '◉' },
-  { id: 'hud', label: 'HUD', icon: '◎' },
+  { id: 'home', label: 'Jarvis', icon: '◉' },
   { id: 'drive', label: 'Drive', icon: '➤' },
+  { id: 'pc', label: 'PC & Cams', icon: '▣' },
   { id: 'lists', label: 'Lists', icon: '☰' },
   { id: 'os', label: 'OS', icon: '⌂' },
 ];
@@ -70,22 +72,22 @@ function readLink(url: string | null): { path: string; query: Record<string, str
 function JarvisScreen() {
   const jarvis = useRef<Jarvis | null>(null);
   const [snap, setSnap] = useState<Snapshot>({ phase: 'starting', level: 0, turns: [], note: '', listening: true, draft: null, pcOnline: null,
-    osLink: null, osLan: null, kit: null, drive: false, photo: null, lowPower: false });
-  const [tab, setTab] = useState<Tab>('talk');
+    osLink: null, osLan: null, kit: null, drive: false, photo: null, lowPower: false, translate: false, ringing: false });
+  const [tab, setTab] = useState<Tab>('home');
+  const [booting, setBooting] = useState(true);
+  const [sheet, setSheet] = useState<'history' | 'sounds' | null>(null);
   const [charging, setCharging] = useState(false);
   const [listsKey, setListsKey] = useState(0);
   const [settings, setSettings] = useState<Settings>(DEFAULTS);
   const [showSettings, setShowSettings] = useState(false);
   const [typed, setTyped] = useState('');
   const [bootError, setBootError] = useState('');
-  const boot = useRef(new Animated.Value(0)).current;
   const pendingLink = useRef<string | null>(null);
   const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   // iPhone Duo: narrow outer screen when closed, big near-square inner screen when open. Lay out by the space we
   // actually have (it changes live as the phone folds), never by device type.
   const wide = width >= 600 && width / height > 0.75;
-  const orbSize = Math.round(wide ? Math.min(height * 0.42, width * 0.3, 360) : Math.min(width * 0.58, height * 0.28, 260));
 
   const { stream } = useAudioStream({
     sampleRate: 16000,
@@ -102,7 +104,7 @@ function JarvisScreen() {
     Battery.getBatteryStateAsync().then((b) => setCharging(b === Battery.BatteryState.CHARGING || b === Battery.BatteryState.FULL)).catch(() => {});
     return () => sub.remove();
   }, []);
-  const awake = tab === 'drive' || (tab === 'hud' && charging);
+  const awake = tab === 'drive' || (tab === 'home' && charging) || snap.translate;
   useEffect(() => {
     if (awake) activateKeepAwakeAsync('jarvis').catch(() => {});
     else deactivateKeepAwake('jarvis').catch(() => {});
@@ -130,17 +132,16 @@ function JarvisScreen() {
       return;
     }
     if (l.path === 'talk' || l.path === 'listen' || l.path === '') {
-      setTab((t) => (t === 'drive' ? t : 'talk'));
+      setTab((t) => (t === 'drive' ? t : 'home'));
       j.tap();
     } else if (l.path === 'home') j.arrivedHome();
     else if (l.path === 'health') j.healthFromShortcut(l.query, l.query.briefing === '1' || l.query.briefing === 'true');
     else if (l.path === 'briefing') j.healthFromShortcut(l.query, true);
     else if (l.path === 'drive') setTab('drive');
-    else if (l.path === 'hud') setTab('hud');
+    else if (l.path === 'hud') setTab('home');
   };
 
   useEffect(() => {
-    Animated.timing(boot, { toValue: 1, duration: 1600, useNativeDriver: true }).start();
     let unsub: (() => void) | undefined;
     const linkSub = Linking.addEventListener('url', ({ url }) => handleLink(url));
     (async () => {
@@ -218,7 +219,7 @@ function JarvisScreen() {
     <View style={styles.top}>
       <View>
         <Text style={styles.brand}>J.A.R.V.I.S.</Text>
-        <Text style={styles.pc}>{snap.pcOnline === null ? ' ' : snap.pcOnline ? '● PC Jarvis online' : '○ PC Jarvis offline'}</Text>
+        <Text style={styles.pc}>{snap.pcOnline === null ? ' ' : snap.pcOnline ? '● PC Jarvis online' : '○ PC Jarvis offline'}{snap.lowPower ? '  · Low Power' : ''}</Text>
       </View>
       <View style={styles.topRight}>
         <Text style={styles.listenLabel}>{snap.listening ? 'Listening' : 'Off'}</Text>
@@ -227,12 +228,11 @@ function JarvisScreen() {
       </View>
     </View>
   );
-  const orb = (
-    <Animated.View style={[styles.center, { opacity: boot, transform: [{ scale: boot.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1] }) }] }]}>
-      <Orb phase={snap.phase} level={snap.level} size={orbSize} onPress={() => jarvis.current?.tap()} />
-      <Text style={[styles.status, wide && styles.statusWide]}>{bootError || STATUS[snap.phase]}</Text>
-      {snap.note ? <Text style={styles.note} numberOfLines={3}>{snap.note}</Text> : null}
-    </Animated.View>
+  const status = (
+    <View style={styles.center}>
+      <Text style={[styles.status, wide && styles.statusWide]}>{bootError || (snap.translate && snap.phase === 'idle' ? 'Translator on: speak English or Spanish' : STATUS[snap.phase])}</Text>
+      {snap.note ? <Text style={styles.note} numberOfLines={2}>{snap.note}</Text> : null}
+    </View>
   );
   const draft = snap.draft ? (
     <View style={styles.draft}>
@@ -244,54 +244,42 @@ function JarvisScreen() {
       </View>
     </View>
   ) : null;
-  const chat = (
-    <FlatList
-      style={styles.list}
-      contentContainerStyle={{ gap: 10, padding: 16 }}
-      data={[...snap.turns].reverse()}
-      inverted
-      keyExtractor={(t) => `${t.at}-${t.role}`}
-      renderItem={({ item }) => (
-        <View style={[styles.bubble, item.role === 'you' ? styles.you : styles.him]}>
-          <Text style={[item.role === 'you' ? styles.youText : styles.himText, wide && styles.textWide]}>{item.text}</Text>
-          {item.offline ? <Text style={styles.offlineTag}>offline</Text> : null}
-        </View>
-      )}
-    />
-  );
+  const lastYou = [...snap.turns].reverse().find((t) => t.role === 'you');
+  const lastHim = [...snap.turns].reverse().find((t) => t.role === 'jarvis');
+  const last = lastHim || lastYou ? (
+    <Pressable style={styles.last} onPress={() => setSheet('history')}>
+      {lastYou ? <Text style={styles.lastYou} numberOfLines={1}>You: {lastYou.text}</Text> : null}
+      {lastHim ? <Text style={styles.lastHim} numberOfLines={wide ? 6 : 3}>{lastHim.text}</Text> : null}
+      <Text style={styles.lastMore}>Tap for history</Text>
+    </Pressable>
+  ) : null;
   const photo = snap.photo ? (
     <View style={styles.photoRow}>
       <Text style={styles.photoText}>📷 Photo attached: ask about it for the next 3 minutes</Text>
       <Pressable onPress={() => jarvis.current?.clearPhoto()} hitSlop={10}><Text style={styles.photoX}>✕</Text></Pressable>
     </View>
   ) : null;
+  const chips = (
+    <View style={styles.chips}>
+      <Chip label="🔥 Pep talk" onPress={() => jarvis.current?.pepTalk()} />
+      <Chip label={snap.translate ? '🇪🇸 Translator ON' : '🇪🇸 Translate'} on={snap.translate} onPress={() => jarvis.current?.setTranslate(!snap.translate)} />
+      <Chip label="🔊 Sounds" onPress={() => setSheet('sounds')} />
+    </View>
+  );
   const input = (
     <View style={styles.inputRow}>
       <Pressable style={styles.camBtn} onPress={camera} hitSlop={6} accessibilityLabel="Show Jarvis something with the camera">
         <Text style={styles.camIcon}>📷</Text>
       </Pressable>
-      <TextInput style={styles.input} value={typed} onChangeText={setTyped} placeholder="Or type to Jarvis…" placeholderTextColor="#4b5d70"
+      <TextInput style={styles.input} value={typed} onChangeText={setTyped} placeholder="Type to Jarvis…" placeholderTextColor="#4b5d70"
         onSubmitEditing={send} returnKeyType="send" />
     </View>
   );
-  const talk = wide ? (
-    <View style={styles.split}>
-      <View style={styles.leftPane}>{orb}</View>
-      <View style={styles.rightPane}>
-        {draft}
-        {photo}
-        {chat}
-        {input}
-      </View>
-    </View>
-  ) : (
-    <>
-      {orb}
-      {draft}
-      {photo}
-      {chat}
-      {input}
-    </>
+  const home = (
+    <Hud brainUrl={settings.brainUrl} kit={snap.kit} pcOnline={snap.pcOnline} dim={charging && new Date().getHours() >= 22}
+      orb={(size) => <Orb phase={snap.phase} level={snap.level} size={size} onPress={() => jarvis.current?.tap()} />}
+      status={status}
+      below={<View style={{ flex: 1, justifyContent: 'flex-end' }}>{draft}{last}{photo}{chips}{input}</View>} />
   );
   const tabs = (
     <View style={[styles.tabs, { paddingBottom: Math.max(insets.bottom, 8) }]}>
@@ -310,16 +298,72 @@ function JarvisScreen() {
       <StatusBar style="light" />
       {header}
       <View style={{ flex: 1 }}>
-        {tab === 'talk' && talk}
-        {tab === 'hud' && <Hud brainUrl={settings.brainUrl} kit={snap.kit} pcOnline={snap.pcOnline} onTalk={() => jarvis.current?.tap()} dim={charging && new Date().getHours() >= 22} />}
-        {tab === 'drive' && <Drive snap={snap} onTalk={() => jarvis.current?.tap()} onAsk={(t) => jarvis.current?.typed(t)} onExit={() => setTab('talk')} />}
+        {tab === 'home' && home}
+        {tab === 'drive' && <Drive snap={snap} onTalk={() => jarvis.current?.tap()} onAsk={(t) => jarvis.current?.typed(t)} onExit={() => setTab('home')} />}
+        {tab === 'pc' && <PcScreen brainUrl={settings.brainUrl} appKey={settings.appKey} pcOnline={snap.pcOnline}
+          busy={snap.phase === 'thinking'} onCommand={(c) => jarvis.current?.runPc(c)} />}
         {tab === 'lists' && <ListsScreen brainUrl={settings.brainUrl} appKey={settings.appKey} refreshKey={listsKey} />}
         {tab === 'os' && <OsScreen links={[snap.osLink, snap.osLan]} pcOnline={snap.pcOnline} />}
       </View>
-      {tab !== 'talk' && snap.draft ? draft : null}
+      {tab !== 'home' && snap.draft ? draft : null}
       {tabs}
+
+      <Modal visible={sheet === 'history'} animationType="slide" presentationStyle="pageSheet" onRequestClose={() => setSheet(null)}>
+        <View style={styles.sheet}>
+          <View style={styles.sheetHead}>
+            <Text style={styles.sheetTitle}>Conversation</Text>
+            <Pressable onPress={() => setSheet(null)} hitSlop={10}><Text style={styles.done}>Done</Text></Pressable>
+          </View>
+          <FlatList
+            style={{ flex: 1 }}
+            contentContainerStyle={{ gap: 10, padding: 16 }}
+            data={[...snap.turns].reverse()}
+            inverted
+            keyExtractor={(t) => `${t.at}-${t.role}`}
+            renderItem={({ item }) => (
+              <View style={[styles.bubble, item.role === 'you' ? styles.you : styles.him]}>
+                <Text style={item.role === 'you' ? styles.youText : styles.himText}>{item.text}</Text>
+                {item.offline ? <Text style={styles.offlineTag}>offline</Text> : null}
+              </View>
+            )}
+          />
+        </View>
+      </Modal>
+
+      <Modal visible={sheet === 'sounds'} animationType="slide" presentationStyle="formSheet" onRequestClose={() => setSheet(null)}>
+        <View style={styles.sheet}>
+          <View style={styles.sheetHead}>
+            <Text style={styles.sheetTitle}>Soundboard</Text>
+            <Pressable onPress={() => setSheet(null)} hitSlop={10}><Text style={styles.done}>Done</Text></Pressable>
+          </View>
+          <View style={styles.soundGrid}>
+            {(Object.keys(SOUNDS) as (keyof typeof SOUNDS)[]).map((n) => (
+              <Pressable key={n} style={({ pressed }) => [styles.soundBtn, pressed && { opacity: 0.6 }]} onPress={() => jarvis.current?.playSound(n)}>
+                <Text style={styles.soundText}>{n}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      </Modal>
+
+      {snap.ringing ? (
+        <View style={styles.ringing}>
+          <Text style={styles.ringTitle}>📱 Here I am!</Text>
+          <Pressable style={styles.ringBtn} onPress={() => jarvis.current?.stopRinging()}><Text style={styles.ringBtnText}>Found it</Text></Pressable>
+        </View>
+      ) : null}
+
       <SettingsSheet visible={showSettings} settings={settings} onClose={closeSettings} onClearHistory={() => jarvis.current?.clearConversation()} />
+      {booting ? <PowerCore size={Math.min(width, height) * 0.6} onDone={() => setBooting(false)} /> : null}
     </KeyboardAvoidingView>
+  );
+}
+
+function Chip({ label, onPress, on }: { label: string; onPress: () => void; on?: boolean }) {
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => [styles.chip, on && styles.chipOn, pressed && { opacity: 0.6 }]}>
+      <Text style={[styles.chipText, on && { color: '#fff' }]}>{label}</Text>
+    </Pressable>
   );
 }
 
@@ -354,6 +398,25 @@ const styles = StyleSheet.create({
   draftBtnText: { color: '#9fc4dc' },
   draftSend: { backgroundColor: '#1E9BFF', borderColor: '#1E9BFF' },
   draftSendText: { color: '#fff', fontWeight: '600' },
+  last: { marginHorizontal: 12, marginTop: 8, padding: 10, borderRadius: 14, backgroundColor: '#0b1320', borderWidth: 1, borderColor: '#1d3448', gap: 3 },
+  lastYou: { color: '#7d97ab', fontSize: 12 },
+  lastHim: { color: '#a8e4ff', fontSize: 15 },
+  lastMore: { color: '#3f6680', fontSize: 10, alignSelf: 'flex-end' },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 12, paddingTop: 8 },
+  chip: { borderWidth: 1, borderColor: '#1d3448', borderRadius: 16, paddingVertical: 7, paddingHorizontal: 12, backgroundColor: '#0b1320' },
+  chipOn: { backgroundColor: '#1E9BFF', borderColor: '#1E9BFF' },
+  chipText: { color: '#9fc4dc', fontSize: 13 },
+  sheet: { flex: 1, backgroundColor: '#070b13', paddingTop: 16 },
+  sheetHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingBottom: 8 },
+  sheetTitle: { color: '#e6f6ff', fontSize: 22, fontWeight: '700' },
+  done: { color: '#3cc8ff', fontSize: 17, fontWeight: '600' },
+  soundGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, padding: 20 },
+  soundBtn: { flexBasis: '46%', flexGrow: 1, height: 84, borderRadius: 18, borderWidth: 1, borderColor: '#2FB6FF66', backgroundColor: '#0b1a2a', alignItems: 'center', justifyContent: 'center' },
+  soundText: { color: '#c9f0ff', fontSize: 16, fontWeight: '700' },
+  ringing: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: '#05070dee', alignItems: 'center', justifyContent: 'center', gap: 24, zIndex: 40 },
+  ringTitle: { color: '#e6f6ff', fontSize: 34, fontWeight: '800' },
+  ringBtn: { backgroundColor: '#1E9BFF', borderRadius: 30, paddingHorizontal: 40, paddingVertical: 18 },
+  ringBtnText: { color: '#fff', fontSize: 22, fontWeight: '700' },
   inputRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingTop: 8, paddingBottom: 8 },
   camBtn: { width: 44, height: 44, borderRadius: 22, borderWidth: 1, borderColor: '#1d3448', alignItems: 'center', justifyContent: 'center', backgroundColor: '#0b1320' },
   camIcon: { fontSize: 20 },

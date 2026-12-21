@@ -6,6 +6,7 @@
 import { AppState, type AppStateStatus } from 'react-native';
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from 'expo-audio';
 import * as Battery from 'expo-battery';
+import * as Notifications from 'expo-notifications';
 import * as Speech from 'expo-speech';
 import * as Haptics from 'expo-haptics';
 import { File, Paths } from 'expo-file-system';
@@ -26,6 +27,7 @@ export type TextDraft = { name: string; phone: string; body: string };
 export type Snapshot = {
   phase: Phase; level: number; turns: Turn[]; note: string; listening: boolean; draft: TextDraft | null; pcOnline: boolean | null;
   osLink: string | null; osLan: string | null; kit: Kit | null; drive: boolean; photo: string | null; lowPower: boolean;
+  translate: boolean; ringing: boolean;
 };
 export type Mic = { start: () => Promise<void>; stop: () => void };
 
@@ -47,6 +49,14 @@ const PREROLL_FRAMES = 14; // ~1.1 s of audio kept so "Hey Jarvis" isn't clipped
 const GATE_HOLD_MS = 2500; // keep the wake word running this long after the last sound
 
 const CHIME = require('../../assets/sounds/chime.wav');
+const FIND_PHONE = require('../../assets/sounds/find_phone.wav');
+export const SOUNDS = {
+  'Power up': require('../../assets/sounds/power_up.wav'),
+  'Charge & fire': require('../../assets/sounds/charge_fire.wav'),
+  'Alert': require('../../assets/sounds/alert.wav'),
+  'Scan': require('../../assets/sounds/scan.wav'),
+  'Systems online': require('../../assets/sounds/online.wav'),
+} as const;
 
 export class Jarvis {
   private wake: OpenWakeWord;
@@ -97,6 +107,9 @@ export class Jarvis {
   private drive = false;
   private photo: { base64: string; uri: string } | null = null;
   private photoUntil = 0;
+  private translate = false;
+  private ringer: AudioPlayer | null = null;
+  private fx: AudioPlayer | null = null;
 
   constructor(run: RunModel, private settings: Settings, private mic: Mic) {
     this.wake = new OpenWakeWord(run);
@@ -141,6 +154,10 @@ export class Jarvis {
     );
     this.tick();
     this.micTimer = setInterval(() => this.checkMic(), 2000);
+    // Tapping the Sunday recap notification asks for the recap.
+    this.subs.push(Notifications.addNotificationResponseReceivedListener((r) => {
+      if (r.notification.request.content.data?.action === 'recap') setTimeout(() => this.ask({ text: 'Give me my weekly recap.', hidden: true }), 800);
+    }));
   }
 
   /** One loop for all background checks, spaced out to save battery. */
@@ -180,7 +197,7 @@ export class Jarvis {
       const res = await fetch(`${brainUrl.replace(/\/$/, '')}/kit`, { headers: { authorization: `Bearer ${appKey}` } });
       if (!res.ok) return;
       this.kit = await res.json();
-      await scheduleRoutine(this.kit!);
+      await scheduleRoutine(this.kit!, (await calendarLines()).length);
       this.emit(true);
     } catch {}
   }
@@ -465,7 +482,8 @@ export class Jarvis {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${appKey}` },
         body: JSON.stringify({
-          audio: input.audio, text: input.text, image: photo?.base64,
+          translate: this.translate,
+          audio: input.audio, text: input.text, image: this.translate ? undefined : photo?.base64,
           history: input.text && !input.hidden ? history.slice(0, -1) : history,
           sarcasm, humour, calendar, drive: this.drive, location,
           health: health ? { steps: health.steps, sleep: health.sleep, workout: health.workout } : null,
@@ -537,6 +555,73 @@ export class Jarvis {
     this.emit(true);
   }
 
+  /** Spanish interpreter: whatever is said next is translated out loud, back and forth, until it's switched off. */
+  setTranslate(on: boolean) {
+    this.translate = on;
+    if (on && !this.listening) this.setListening(true);
+    this.note = on ? 'Translator on: speak English or Spanish' : '';
+    this.emit(true);
+  }
+
+  async pepTalk() {
+    if (this.phase === 'thinking') return;
+    this.stopSpeaking();
+    await this.ask({ text: "Give me a fired-up 20-second pep talk before I knock on this homeowner's door. I'm about to crush it.", hidden: true });
+  }
+
+  playSound(name: keyof typeof SOUNDS) {
+    try {
+      this.fx?.remove();
+      this.fx = createAudioPlayer(SOUNDS[name], { keepAudioSessionActive: true });
+      this.fx.volume = 1;
+      this.fx.play();
+    } catch {}
+  }
+
+  /** A button on the PC tab: runs a command on PC Jarvis and says the answer. */
+  async runPc(command: string) {
+    const { brainUrl, appKey } = this.settings;
+    if (!brainUrl || !appKey || this.phase === 'thinking') return;
+    this.stopSpeaking();
+    this.addTurn('you', command);
+    this.set('thinking');
+    try {
+      const res = await fetch(`${brainUrl.replace(/\/$/, '')}/pc/run`, {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${appKey}` }, body: JSON.stringify({ command }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const reply = data.reply || "PC Jarvis didn't answer, sir.";
+      this.addTurn('jarvis', reply);
+      await this.speak(reply, data.voice);
+    } catch {
+      this.settle();
+    }
+  }
+
+  /** "Jarvis, find my phone" on the PC: rings loudly (even on silent) until you tap "Found it". */
+  private ring() {
+    if (this.ringer) return;
+    try {
+      this.ringer = createAudioPlayer(FIND_PHONE, { keepAudioSessionActive: true });
+      this.ringer.loop = true;
+      this.ringer.volume = 1;
+      this.ringer.play();
+    } catch {}
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
+    notifyNow('Here I am!', 'PC Jarvis asked me to ring. Open Jarvis and tap "Found it".').catch(() => {});
+    setTimeout(() => this.stopRinging(), 60000); // never rings forever
+    this.emit(true);
+  }
+
+  stopRinging() {
+    try {
+      this.ringer?.pause();
+      this.ringer?.remove();
+    } catch {}
+    this.ringer = null;
+    this.emit(true);
+  }
+
   setDrive(on: boolean) {
     this.drive = on;
     if (on && !this.listening) this.setListening(true);
@@ -598,7 +683,7 @@ export class Jarvis {
       clearTimeout(this.watchdog);
       if (this.phase !== 'speaking') return;
       // A question back to you? Listen for the answer without needing "Hey Jarvis" again.
-      if (/\?\s*$/.test(text) && this.micOn) this.wakeUp();
+      if ((this.translate || /\?\s*$/.test(text)) && this.micOn) this.wakeUp();
       else this.settle();
     };
     // Never get stuck on "Speaking": give up after roughly how long the line should take, plus a margin.
@@ -669,7 +754,13 @@ export class Jarvis {
       const first = this.lastEvent === 0;
       this.lastEvent = Math.max(this.lastEvent, data.latest || 0, ...(data.events || []).map((e: { id: number }) => e.id));
       if (!first) {
-        for (const e of data.events || []) this.alert(e.kind, e.text);
+        for (const e of data.events || []) {
+          if (e.kind === 'findphone') this.ring();
+          else {
+            if (e.kind === 'laundry') notifyNow('Laundry', e.text).catch(() => {});
+            this.alert(e.kind, e.text);
+          }
+        }
       }
       this.emit(true);
     } catch {}
@@ -679,7 +770,7 @@ export class Jarvis {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
     showIsland('alert', text);
     this.addTurn('jarvis', text);
-    this.note = kind === 'motion' ? 'Blink camera alert' : kind === 'calendar' ? 'Calendar change' : 'Alert from PC Jarvis';
+    this.note = kind === 'motion' ? 'Blink camera alert' : kind === 'calendar' ? 'Calendar change' : kind === 'laundry' ? 'Laundry' : 'Alert from PC Jarvis';
     if (this.phase === 'idle' || this.phase === 'off') {
       this.speak(kind === 'motion' ? `Sir, ${text.replace(/^🎥\s*/, '').replace(/^Motion:\s*/i, 'motion at ')}.`
         : kind === 'calendar' ? `Heads up, sir. ${text}` : text);
@@ -721,7 +812,8 @@ export class Jarvis {
 
   private snapshot(): Snapshot {
     return { phase: this.phase, level: this.level, turns: this.turns, note: this.note, listening: this.listening, draft: this.draft,
-      pcOnline: this.pcOnline, osLink: this.osLink, osLan: this.osLan, kit: this.kit, drive: this.drive, photo: this.photo?.uri || null, lowPower: this.lowPower };
+      pcOnline: this.pcOnline, osLink: this.osLink, osLan: this.osLan, kit: this.kit, drive: this.drive, photo: this.photo?.uri || null, lowPower: this.lowPower,
+      translate: this.translate, ringing: Boolean(this.ringer) };
   }
 
   /** Updates the screen. Mic-level updates are skipped in the background and capped at ~8 a second (battery). */

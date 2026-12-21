@@ -63,6 +63,15 @@ export function SettingsSheet({ visible, settings, onClose, onClearHistory }: { 
           StandBy: charge the phone on its side, locked; swipe to the widgets and add Jarvis.
         </Text>
 
+        <Text style={styles.section}>Lock Screen: next appointment</Text>
+        <Text style={styles.hint}>Hold the Lock Screen → Customize → Lock Screen → tap the widget area → Jarvis. It shows your next appointment from your calendar.</Text>
+
+        <Text style={styles.section}>Find my phone</Text>
+        <Text style={styles.hint}>Say "Jarvis, find my phone" to PC Jarvis and this phone rings loudly, even on silent. It works while Jarvis is open in the background with Listening on.</Text>
+
+        <Text style={styles.section}>After an appointment</Text>
+        <Text style={styles.hint}>Say "Notes for the Garza quote: liked the grey flake, call back Friday". He tidies them up and saves them to that quote in your TSR kit.</Text>
+
         <Text style={styles.section}>Battery</Text>
         <Text style={styles.hint}>
           Turn the Listening switch off when you don't need "Hey Jarvis": the microphone, Dynamic Island and background work all stop. You can still tap him or use the Action Button. In Low Power Mode he checks in less often.

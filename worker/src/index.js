@@ -51,9 +51,12 @@ const INSTRUCTIONS = `Reply with JSON only.
   "event" - put something on his calendar. "body": the title, "when": start as YYYY-MM-DDTHH:MM, "minutes": length (60 if not said), "place": address or place if said.
   "directions" - he wants directions to, or how long it takes to get to, a place or his next appointment. "place": the full address or place name (take it from his calendar for appointments). "reply" can be empty.
   "list" - add to or remove from a list (grocery, to-do, ideas, notes...). "list": the list's name in lowercase, one or two words ("grocery", "to-do", "notes", "ideas"); "add": items to add separated by " | "; "remove": items to remove separated by " | ". To read a list out, use "none" and read it from his lists below.
+  "note" - notes about a customer or appointment (he just left an appointment, or says "add a note to the Garza quote"). "name": the customer's name, "body": the notes cleaned up into short clear sentences. "reply" can be empty.
   "text" - the user wants to text a customer or person. "name": who, "body": the full message, written as Noah in first person, short and friendly; follow-up texts to homeowners start with "Hi <first name>, this is Noah with Deluxe Garages." Never send it yourself; "reply" says it's ready for him to check.
 If he says he just got home, use "pc" with "command": "turn on the lights" and put a short welcome-home recap (anything due today, follow-ups, tomorrow's first appointment) in "reply".
 For "pc", "reply" holds only anything extra to say after the command's result (usually empty).
+Business ideas for Kai's AI Labs (his AI and website business) go on the "ideas" list with "list".
+If he asks for a weekly recap, cover last pay week's sales, what's pending, follow-ups due and the week ahead on his calendar.
 If he sends a photo, answer about the photo: describe it, read text in it, or answer his question about it.
 If the user says good morning or asks for a briefing, give a short briefing: today's weather, today's calendar, follow-ups due, how the pay week is going, and his health numbers if you have them.`;
 
@@ -64,7 +67,7 @@ const SCHEMA = {
     reply: { type: 'STRING' },
     remember: { type: 'STRING' },
     forget: { type: 'STRING' },
-    action: { type: 'STRING', enum: ['none', 'search', 'pc', 'sold', 'text', 'reminder', 'event', 'directions', 'list'] },
+    action: { type: 'STRING', enum: ['none', 'search', 'pc', 'sold', 'text', 'reminder', 'event', 'directions', 'list', 'note'] },
     when: { type: 'STRING' },
     minutes: { type: 'NUMBER' },
     place: { type: 'STRING' },
@@ -105,6 +108,14 @@ export default {
         await changeList(env, await loadLists(env), String(list).toLowerCase(), add, remove);
         return json({ lists: await loadLists(env) });
       }
+      if (p === '/cams' && request.method === 'GET') return await cams(env);
+      if (p === '/pc/run' && request.method === 'POST') {
+        const { command } = await request.json();
+        if (!command) return json({ error: 'no command' }, 400);
+        const reply = await pcCommand(env, String(command).slice(0, 300), await pcOnline(env));
+        const voice = env.ELEVENLABS_API_KEY ? await speak(env, reply).catch(() => null) : null;
+        return json({ reply, voice });
+      }
       if (p === '/pc/next' && request.method === 'GET') return await pcNext(env, url, request);
       if (p === '/pc/done' && request.method === 'POST') return await pcDone(request, env);
       if (p === '/pc/event' && request.method === 'POST') return await pcEvent(request, env);
@@ -121,11 +132,12 @@ export default {
 async function talk(request, env) {
   const body = await request.json();
   const { audio, text, image, history = [], sarcasm = 30, humour = 50, wantVoice = true, calendar = [], drive = false,
-    health = null, location = null } = body;
+    health = null, location = null, translate = false } = body;
   if (!audio && !text && !image) return json({ error: 'nothing to hear' }, 400);
   if (audio && audio.length * 0.75 > MAX_AUDIO_BYTES) return json({ error: 'recording too long' }, 413);
   if (image && image.length * 0.75 > MAX_IMAGE_BYTES) return json({ error: 'photo too big' }, 413);
 
+  if (translate) return await interpret(env, audio, text, wantVoice);
   const [facts, weather, kit, pc, lists] = await Promise.all([loadFacts(env), homeWeather(env), kitSummary(env), pcOnline(env), loadLists(env)]);
   let system = PERSONALITY + tone(sarcasm, humour);
   if (facts.length) system += '\n\nThings the user asked you to remember:\n- ' + facts.join('\n- ');
@@ -191,6 +203,8 @@ async function talk(request, env) {
     } else if (a.action === 'list' && a.list) {
       const note = await changeList(env, lists, a.list, a.add, a.remove);
       if (!reply) reply = note;
+    } else if (a.action === 'note' && a.body) {
+      reply = await addQuoteNote(env, a.name, a.body);
     } else if (a.action === 'sold') {
       reply = await logSold(env, a.name, a.amount);
     } else if (a.action === 'text' && a.body) {
@@ -486,8 +500,12 @@ async function pcDone(request, env) {
 
 async function pcEvent(request, env) {
   await linkReady(env);
-  const { kind, text } = await request.json();
-  await env.LINK.prepare('INSERT INTO events (kind, text, created) VALUES (?, ?, ?)').bind(String(kind || 'alert').slice(0, 30), String(text || '').slice(0, 300), Date.now()).run();
+  const { kind, text, image } = await request.json();
+  const { meta } = await env.LINK.prepare('INSERT INTO events (kind, text, created) VALUES (?, ?, ?)').bind(String(kind || 'alert').slice(0, 30), String(text || '').slice(0, 300), Date.now()).run();
+  // A camera snapshot (small JPEG) for the app's camera tiles, kept 3 days.
+  if (image && env.MEMORY && typeof image === 'string' && image.length < 400_000) {
+    await env.MEMORY.put(`img:${meta.last_row_id}`, image, { expirationTtl: 3 * 86400 });
+  }
   await env.LINK.prepare('DELETE FROM events WHERE created < ?').bind(Date.now() - 3 * 86400000).run();
   return json({ ok: true });
 }
@@ -525,13 +543,65 @@ async function kitNumbers(env) {
   const sold = list.filter((q) => q.status === 'sold' && (q.statusDate || '') >= start);
   const today = todayISO();
   const due = list.filter((q) => q.status !== 'sold' && q.fu && String(q.fu).slice(0, 10) <= today);
+  const prevStart = new Date(start + 'T12:00:00Z');
+  prevStart.setUTCDate(prevStart.getUTCDate() - 7);
+  const ps = prevStart.toISOString().slice(0, 10);
+  const last = list.filter((q) => q.status === 'sold' && (q.statusDate || '') >= ps && (q.statusDate || '') < start);
   return {
     weekStart: start,
+    lastWeek: { sold: last.length, total: Math.round(last.reduce((n, q) => n + soldAmount(q), 0)) },
     sold: sold.length,
     total: Math.round(sold.reduce((n, q) => n + soldAmount(q), 0)),
     pending: list.filter((q) => q.status === 'pending').length,
     due: due.slice(0, 20).map((q) => q.name || 'unnamed'),
   };
+}
+
+async function cams(env) {
+  if (!(await linkReady(env))) return json({ shots: [] });
+  const rows = (await env.LINK.prepare("SELECT id, text, created FROM events WHERE kind = 'motion' ORDER BY id DESC LIMIT 12").all()).results;
+  const shots = await Promise.all(rows.map(async (r) => ({ ...r, image: env.MEMORY ? await env.MEMORY.get(`img:${r.id}`) : null })));
+  return json({ shots });
+}
+
+// ---------------------------------------------------------------- notes on TSR quotes
+
+async function addQuoteNote(env, name, body) {
+  if (!env.KIT) return "I can't reach your TSR kit from here yet, sir.";
+  if (!name) return 'Which customer are those notes for, sir?';
+  const match = await findCustomer(env, name);
+  if (!match) return `I couldn't find a quote for ${name}, sir. Who was it?`;
+  const list = await quotes(env);
+  const stamp = new Date().toLocaleDateString('en-US', { timeZone: TZ, month: 'short', day: 'numeric' });
+  const notes = [match.notes, `${stamp}: ${body.slice(0, 1000)}`].filter(Boolean).join('\n');
+  const next = list.map((q) => (q.id === match.id ? { ...q, notes } : q));
+  await env.KIT.put('quotes', JSON.stringify(next));
+  return `Saved your notes to ${match.name}'s quote, sir.`;
+}
+
+// ---------------------------------------------------------------- Spanish interpreter
+
+async function interpret(env, audio, text, wantVoice) {
+  const system = 'You are a live interpreter between Noah (English) and a homeowner who speaks Spanish. ' +
+    'If what was said is in English, translate it into natural, polite Latin American Spanish. If it is in Spanish, translate it into English. ' +
+    'Keep the meaning, tone and numbers exactly; do not add or answer anything yourself. Reply with JSON only: ' +
+    '"heard": exactly what was said in its own language (empty if nothing intelligible), "reply": only the translation.';
+  const parts = [];
+  if (audio) parts.push({ inline_data: { mime_type: 'audio/wav', data: audio } });
+  parts.push({ text: text ? String(text).slice(0, 2000) : '(Translate the recording.)' });
+  const data = await gemini(env, {
+    system_instruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.2,
+      responseSchema: { type: 'OBJECT', properties: { heard: { type: 'STRING' }, reply: { type: 'STRING' } }, required: ['heard', 'reply'] } },
+  });
+  let out = { heard: '', reply: '' };
+  try {
+    const j = JSON.parse((data.candidates?.[0]?.content?.parts || []).map((x) => x.text || '').join(''));
+    out = { heard: s(j.heard), reply: s(j.reply) };
+  } catch {}
+  const voice = wantVoice && out.reply && env.ELEVENLABS_API_KEY ? await speak(env, out.reply).catch(() => null) : null;
+  return json({ ...out, voice, memory: null, action: null, translated: true });
 }
 
 // ---------------------------------------------------------------- lists and notes (KV)
