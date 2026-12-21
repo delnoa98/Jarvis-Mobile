@@ -70,7 +70,7 @@ function readLink(url: string | null): { path: string; query: Record<string, str
 function JarvisScreen() {
   const jarvis = useRef<Jarvis | null>(null);
   const [snap, setSnap] = useState<Snapshot>({ phase: 'starting', level: 0, turns: [], note: '', listening: true, draft: null, pcOnline: null,
-    osLink: null, kit: null, drive: false, photo: null, lowPower: false });
+    osLink: null, osLan: null, kit: null, drive: false, photo: null, lowPower: false });
   const [tab, setTab] = useState<Tab>('talk');
   const [charging, setCharging] = useState(false);
   const [listsKey, setListsKey] = useState(0);
@@ -314,7 +314,7 @@ function JarvisScreen() {
         {tab === 'hud' && <Hud brainUrl={settings.brainUrl} kit={snap.kit} pcOnline={snap.pcOnline} onTalk={() => jarvis.current?.tap()} dim={charging && new Date().getHours() >= 22} />}
         {tab === 'drive' && <Drive snap={snap} onTalk={() => jarvis.current?.tap()} onAsk={(t) => jarvis.current?.typed(t)} onExit={() => setTab('talk')} />}
         {tab === 'lists' && <ListsScreen brainUrl={settings.brainUrl} appKey={settings.appKey} refreshKey={listsKey} />}
-        {tab === 'os' && <OsScreen link={snap.osLink} pcOnline={snap.pcOnline} />}
+        {tab === 'os' && <OsScreen links={[snap.osLink, snap.osLan]} pcOnline={snap.pcOnline} />}
       </View>
       {tab !== 'talk' && snap.draft ? draft : null}
       {tabs}

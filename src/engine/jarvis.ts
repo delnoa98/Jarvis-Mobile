@@ -25,7 +25,7 @@ export type Turn = { role: 'you' | 'jarvis'; text: string; at: number; offline?:
 export type TextDraft = { name: string; phone: string; body: string };
 export type Snapshot = {
   phase: Phase; level: number; turns: Turn[]; note: string; listening: boolean; draft: TextDraft | null; pcOnline: boolean | null;
-  osLink: string | null; kit: Kit | null; drive: boolean; photo: string | null; lowPower: boolean;
+  osLink: string | null; osLan: string | null; kit: Kit | null; drive: boolean; photo: string | null; lowPower: boolean;
 };
 export type Mic = { start: () => Promise<void>; stop: () => void };
 
@@ -92,6 +92,7 @@ export class Jarvis {
   private subs: { remove: () => void }[] = [];
   // features
   private osLink: string | null = null;
+  private osLan: string | null = null;
   private kit: Kit | null = null;
   private drive = false;
   private photo: { base64: string; uri: string } | null = null;
@@ -664,6 +665,7 @@ export class Jarvis {
       const data = await res.json();
       this.pcOnline = Boolean(data.pc);
       if (data.os) this.osLink = data.os;
+      if (data.osLan) this.osLan = data.osLan;
       const first = this.lastEvent === 0;
       this.lastEvent = Math.max(this.lastEvent, data.latest || 0, ...(data.events || []).map((e: { id: number }) => e.id));
       if (!first) {
@@ -719,7 +721,7 @@ export class Jarvis {
 
   private snapshot(): Snapshot {
     return { phase: this.phase, level: this.level, turns: this.turns, note: this.note, listening: this.listening, draft: this.draft,
-      pcOnline: this.pcOnline, osLink: this.osLink, kit: this.kit, drive: this.drive, photo: this.photo?.uri || null, lowPower: this.lowPower };
+      pcOnline: this.pcOnline, osLink: this.osLink, osLan: this.osLan, kit: this.kit, drive: this.drive, photo: this.photo?.uri || null, lowPower: this.lowPower };
   }
 
   /** Updates the screen. Mic-level updates are skipped in the background and capped at ~8 a second (battery). */

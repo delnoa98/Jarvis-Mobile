@@ -464,6 +464,8 @@ async function pcNext(env, url, request) {
   const wait = Math.min(25, Math.max(0, Number(url.searchParams.get('wait') || 20))) * 1000;
   const os = request.headers.get('x-jarvis-os'); // the Agentic OS dashboard's link (a header: it holds the hub key, so it stays out of logs)
   if (os && /^https?:\/\//.test(os) && env.MEMORY && (await env.MEMORY.get('pc:os')) !== os) await env.MEMORY.put('pc:os', os.slice(0, 500));
+  const osLan = request.headers.get('x-jarvis-os-lan'); // the same page on the home Wi-Fi, for when Tailscale is off
+  if (osLan && /^http:\/\//.test(osLan) && env.MEMORY && (await env.MEMORY.get('pc:os-lan')) !== osLan) await env.MEMORY.put('pc:os-lan', osLan.slice(0, 500));
   const until = Date.now() + wait;
   for (;;) {
     await env.LINK.prepare("INSERT INTO seen (name, at) VALUES ('pc', ?) ON CONFLICT(name) DO UPDATE SET at = excluded.at").bind(Date.now()).run();
@@ -494,8 +496,8 @@ async function phoneEvents(env, since) {
   if (!(await linkReady(env))) return json({ events: [], pc: false });
   const events = (await env.LINK.prepare('SELECT id, kind, text, created FROM events WHERE id > ? ORDER BY id LIMIT 20').bind(since || 0).all()).results;
   const latest = await env.LINK.prepare('SELECT MAX(id) AS id FROM events').first();
-  const os = env.MEMORY ? await env.MEMORY.get('pc:os') : null;
-  return json({ events: since ? events : [], latest: latest?.id || 0, pc: await pcOnline(env), os });
+  const [os, osLan] = env.MEMORY ? await Promise.all([env.MEMORY.get('pc:os'), env.MEMORY.get('pc:os-lan')]) : [null, null];
+  return json({ events: since ? events : [], latest: latest?.id || 0, pc: await pcOnline(env), os, osLan });
 }
 
 // ---------------------------------------------------------------- widget, HUD and notifications
