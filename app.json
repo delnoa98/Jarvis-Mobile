@@ -3,7 +3,7 @@
     "name": "Jarvis",
     "slug": "jarvis-mobile",
     "version": "1.0.0",
-    "orientation": "portrait",
+    "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
     "scheme": "jarvis",
@@ -16,22 +16,34 @@
       "bundleIdentifier": "com.kaisailabs.jarvis",
       "supportsTablet": false,
       "infoPlist": {
-        "UIBackgroundModes": ["audio"],
+        "UIBackgroundModes": [
+          "audio"
+        ],
         "NSSupportsLiveActivities": true,
         "NSMicrophoneUsageDescription": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
         "ITSAppUsesNonExemptEncryption": false
       }
     },
     "plugins": [
-      ["expo-audio", {
-        "microphonePermission": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
-        "enableBackgroundRecording": true,
-        "enableBackgroundPlayback": true
-      }],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Jarvis listens for \"Hey Jarvis\" and hears what you ask him.",
+          "enableBackgroundRecording": true,
+          "enableBackgroundPlayback": true
+        }
+      ],
       "expo-live-activity",
       "onnxruntime-react-native",
       "expo-secure-store",
-      ["expo-build-properties", { "ios": { "deploymentTarget": "17.0" } }]
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "deploymentTarget": "17.0"
+          }
+        }
+      ]
     ]
   }
 }

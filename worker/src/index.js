@@ -19,12 +19,13 @@ const DEFAULT_VOICE = 'eIGJhAPUg5ggwGv51Ypg'; // PC Jarvis's ElevenLabs voice se
 const ELEVEN_MODEL = 'eleven_flash_v2_5';
 const MAX_AUDIO_BYTES = 2_000_000; // ~60 s of 16 kHz mono WAV
 const MAX_FACTS = 200;
+const HOME = { name: 'San Antonio', lat: 29.51, lon: -98.557 }; // PC Jarvis's weather spot
 
 const PERSONALITY =
   "You are JARVIS, the user's voice assistant, now running in an app on his iPhone. " +
   "Speak like a calm, polite, dry-witted British butler and call the user 'sir'. " +
   'Your replies are read aloud, so answer in one to three short sentences with no markdown, lists, emojis or links. ' +
-  "From the phone you can talk, answer questions and remember things. You can't control his PC, lights, TV, Discord, " +
+  "From the phone you can talk, answer questions, remember things and give the weather from the forecast below. You can't control his PC, lights, TV, Discord, " +
   'apps or settings yet, so never claim or imply you did; if he asks for one of those, say that part is still on the ' +
   'PC for now. If the request is unclear or is missing something you need, ask one short clarifying question ' +
   'ending with a question mark instead of guessing.';
@@ -77,6 +78,8 @@ async function talk(request, env) {
   const facts = await loadFacts(env);
   let system = PERSONALITY + tone(sarcasm, humour);
   if (facts.length) system += '\n\nThings the user asked you to remember:\n- ' + facts.join('\n- ');
+  const weather = await homeWeather(env);
+  if (weather) system += '\n\n' + weather;
   system += `\n\nToday is ${new Date().toLocaleString('en-US', { timeZone: 'America/Chicago', dateStyle: 'full', timeStyle: 'short' })} (San Antonio time).`;
   system += '\n\n' + INSTRUCTIONS;
 
@@ -159,6 +162,47 @@ async function speak(env, text) {
   });
   if (!res.ok) return null;
   return toBase64(await res.arrayBuffer());
+}
+
+// Current weather and the next 3 days for home, from Open-Meteo (free, no key), cached for 15 minutes.
+async function homeWeather(env) {
+  try {
+    const cached = env.MEMORY && (await env.MEMORY.get('weather'));
+    if (cached) return cached;
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${HOME.lat}&longitude=${HOME.lon}` +
+      '&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m' +
+      '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max' +
+      '&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=America%2FChicago&forecast_days=4';
+    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return '';
+    const w = await res.json();
+    const c = w.current;
+    let text = `Weather in ${HOME.name} right now: ${Math.round(c.temperature_2m)}°F (feels ${Math.round(c.apparent_temperature)}°F), ` +
+      `${sky(c.weather_code)}, humidity ${c.relative_humidity_2m}%, wind ${Math.round(c.wind_speed_10m)} mph.`;
+    const d = w.daily;
+    for (let i = 0; i < d.time.length; i++) {
+      const day = i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : new Date(d.time[i] + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long' });
+      text += `\n${day}: ${sky(d.weather_code[i])}, high ${Math.round(d.temperature_2m_max[i])}°F, low ${Math.round(d.temperature_2m_min[i])}°F, ` +
+        `${d.precipitation_probability_max[i]}% chance of rain, wind up to ${Math.round(d.wind_speed_10m_max[i])} mph.`;
+    }
+    if (env.MEMORY) await env.MEMORY.put('weather', text, { expirationTtl: 900 });
+    return text;
+  } catch {
+    return '';
+  }
+}
+
+function sky(code) {
+  if (code === 0) return 'clear';
+  if (code <= 2) return 'partly cloudy';
+  if (code === 3) return 'overcast';
+  if (code <= 48) return 'foggy';
+  if (code <= 57) return 'drizzle';
+  if (code <= 67) return 'rain';
+  if (code <= 77) return 'snow';
+  if (code <= 82) return 'rain showers';
+  if (code <= 86) return 'snow showers';
+  return 'thunderstorms';
 }
 
 async function loadFacts(env) {

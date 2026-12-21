@@ -39,6 +39,8 @@ export class Jarvis {
   private lastWake = 0;
   private rec: { frames: Int16Array[]; begin: number; started: boolean; lastLoud: number } | null = null;
   private player: AudioPlayer | null = null;
+  private speechToken = 0;
+  private watchdog: ReturnType<typeof setTimeout> | undefined;
   private chime: AudioPlayer | null = null;
   private britishVoice: string | undefined;
   private listeners = new Set<(s: Snapshot) => void>();
@@ -229,37 +231,61 @@ export class Jarvis {
 
   private async speak(text: string, mp3Base64?: string | null) {
     this.set('speaking');
+    const token = ++this.speechToken;
+    let finished = false;
     const done = () => {
+      if (finished || token !== this.speechToken) return;
+      finished = true;
+      clearTimeout(this.watchdog);
       if (this.phase !== 'speaking') return;
       // A question back to you? Listen for the answer without needing "Hey Jarvis" again.
       if (/\?\s*$/.test(text)) this.wakeUp();
       else this.set('idle');
     };
-    if (mp3Base64) {
-      try {
-        const file = new File(Paths.cache, `jarvis-${Date.now()}.mp3`);
-        file.write(mp3Base64, { encoding: 'base64' });
-        this.player?.remove();
-        const player = createAudioPlayer(file.uri);
-        this.player = player;
-        const sub = player.addListener('playbackStatusUpdate', (s) => {
-          if (s.didJustFinish) {
-            sub.remove();
-            try { file.delete(); } catch {}
-            done();
-          }
-        });
-        player.play();
-        return;
-      } catch {
-        // fall back to the phone's own voice below
-      }
+    // Never get stuck on "Speaking": give up after roughly how long the line should take, plus a margin.
+    clearTimeout(this.watchdog);
+    this.watchdog = setTimeout(done, 8000 + text.length * 90);
+
+    const phoneVoice = () => {
+      if (finished || token !== this.speechToken) return;
+      Speech.speak(text, { language: 'en-GB', voice: this.britishVoice, rate: 1.02, onDone: done, onError: done });
+    };
+
+    if (!mp3Base64) return phoneVoice();
+    try {
+      const file = new File(Paths.cache, `jarvis-${Date.now()}.mp3`);
+      await file.write(mp3Base64, { encoding: 'base64' }); // must finish before the player opens it
+      if (token !== this.speechToken) return;
+      this.player?.remove();
+      const player = createAudioPlayer(file.uri);
+      this.player = player;
+      let started = false;
+      const sub = player.addListener('playbackStatusUpdate', (st) => {
+        if (st.playing) started = true;
+        if (st.didJustFinish) {
+          sub.remove();
+          try { file.delete(); } catch {}
+          done();
+        }
+      });
+      player.play();
+      // If his ElevenLabs voice hasn't started within 4 s, say it with the phone's own voice instead.
+      setTimeout(() => {
+        if (!started && !finished && token === this.speechToken) {
+          sub.remove();
+          try { player.remove(); } catch {}
+          phoneVoice();
+        }
+      }, 4000);
+    } catch {
+      phoneVoice();
     }
-    Speech.speak(text, { language: 'en-GB', voice: this.britishVoice, rate: 1.02, onDone: done, onStopped: () => {} });
   }
 
   private stopSpeaking() {
     if (this.phase !== 'speaking') return;
+    this.speechToken++;
+    clearTimeout(this.watchdog);
     try {
       this.player?.pause();
       this.player?.remove();

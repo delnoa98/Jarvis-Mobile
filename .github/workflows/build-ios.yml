@@ -13,14 +13,19 @@ permissions:
 
 jobs:
   ios:
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
+      # iPhone Duo only gives an app its full inner screen when the app is built with Xcode 27.1 or newer.
+      - name: Pick Xcode 27.1+
+        run: |
+          ls -d /Applications/Xcode*.app
+          XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XC" ]; then echo "::error::No Xcode 27 on this runner; iPhone Duo full-screen needs Xcode 27.1+"; exit 1; fi
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
 
       - uses: actions/setup-node@v4
         with:
