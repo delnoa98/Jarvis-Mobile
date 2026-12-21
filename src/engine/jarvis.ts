@@ -10,7 +10,7 @@ import { File, Paths } from 'expo-file-system';
 import { OpenWakeWord, FRAME, type RunModel } from '../wake/openWakeWord';
 import { ClapDetector } from '../wake/clap';
 import { Framer, rms, wavBase64 } from './audio';
-import { showIsland, type Mood } from './island';
+import { hideIsland, showIsland, type Mood } from './island';
 import { calendarLines, saveFactsLocally } from './context';
 import { loadHistory, saveHistory, clearHistory } from './history';
 import { offlineAnswer, offlineAvailable, transcribe } from './offline';
@@ -532,7 +532,9 @@ export class Jarvis {
       : phase === 'error' ? 'offline'
       : 'listening';
     const lastYou = [...this.turns].reverse().find((t) => t.role === 'you');
-    showIsland(mood, phase === 'thinking' && lastYou ? `"${lastYou.text}"` : undefined);
+    // Listening switched off: no Dynamic Island at all, so nothing runs or shows. It comes back for a tapped question.
+    if (phase === 'off') hideIsland();
+    else showIsland(mood, phase === 'thinking' && lastYou ? `"${lastYou.text}"` : undefined);
     this.emit();
   }
 

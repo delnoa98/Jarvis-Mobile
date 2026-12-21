@@ -3,7 +3,7 @@ import { Animated, FlatList, KeyboardAvoidingView, Platform, Pressable, StyleShe
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
-import { useKeepAwake } from 'expo-keep-awake';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import * as Linking from 'expo-linking';
 import * as SMS from 'expo-sms';
 import { Jarvis, type Snapshot } from './engine/jarvis';
@@ -51,7 +51,6 @@ function JarvisScreen() {
   // actually have (it changes live as the phone folds), never by device type.
   const wide = width >= 600 && width / height > 0.75;
   const orbSize = Math.round(wide ? Math.min(height * 0.42, width * 0.3, 360) : Math.min(width * 0.58, height * 0.28, 260));
-  useKeepAwake('jarvis-foreground'); // screen stays on while he's open; in the background he keeps listening anyway
 
   const { stream } = useAudioStream({
     sampleRate: 16000,
@@ -59,6 +58,12 @@ function JarvisScreen() {
     encoding: 'int16',
     onBuffer: (b) => jarvis.current?.onAudio(b.data),
   });
+
+  // Screen stays on while he's listening and open. Listening off: the phone sleeps normally, saving battery.
+  useEffect(() => {
+    if (snap.listening) activateKeepAwakeAsync('jarvis').catch(() => {});
+    else deactivateKeepAwake('jarvis').catch(() => {});
+  }, [snap.listening]);
 
   useEffect(() => {
     Animated.timing(boot, { toValue: 1, duration: 1600, useNativeDriver: true }).start();
