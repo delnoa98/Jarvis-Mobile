@@ -1,5 +1,5 @@
 # Builds Jarvis for iPhone on GitHub's Macs (free) and attaches an unsigned Jarvis.ipa to a GitHub Release.
-# Sideloadly on the gaming PC signs it with your free Apple ID and installs it.
+# iloader signs it with your free Apple ID and installs it on the iPhone.
 name: Build iPhone app
 
 on:
@@ -22,7 +22,7 @@ jobs:
       - name: Pick Xcode 27.1+
         run: |
           ls -d /Applications/Xcode*.app
-          XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -v -i beta | sort -V | tail -1)
+          XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -v -i -E "beta|release_candidate" | sort -V | tail -1)
           if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
           xcodebuild -version
           xcodebuild -version | grep -Eq 'Xcode (27\.[1-9]|2[89])' || { echo "::error::iPhone Duo full-screen needs Xcode 27.1+"; exit 1; }
@@ -79,7 +79,7 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: Jarvis build ${{ github.run_number }}
           body: |
-            Download **Jarvis.ipa**, drag it into Sideloadly on the gaming PC, and press Start.
+            Download **Jarvis.ipa** and install it with iloader (free Apple ID; reinstall every 7 days).
             Commit: ${{ github.sha }}
           files: Jarvis.ipa
           make_latest: true
